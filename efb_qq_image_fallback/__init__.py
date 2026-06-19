@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
@@ -23,7 +24,7 @@ from ehforwarderbot.utils import get_config_path, get_data_path
 
 from .config import Config
 from .db import PendingRow, Queue
-from .fetch import build_url, fetch_sync
+from .fetch import build_url, close_and_unlink, fetch_sync
 from .hash_extract import extract_hash_from_text
 from .placeholder import placeholder_file
 from .worker import RetryWorker
@@ -57,8 +58,12 @@ class QQImageFallbackMiddleware(Middleware):
         self.worker: Optional[RetryWorker] = None
         self._started = False
         self._start_lock = threading.Lock()
+        self._stop_lock = threading.Lock()
+        self._stopping = threading.Event()
+        self._queue_closed = False
         self._refresh_server: Optional[ThreadingHTTPServer] = None
         self._refresh_server_thread: Optional[threading.Thread] = None
+        self._shutdown_watcher_thread: Optional[threading.Thread] = None
         self._manual_refresh_thread: Optional[threading.Thread] = None
         self._manual_refresh_lock = threading.Lock()
 
@@ -69,6 +74,7 @@ class QQImageFallbackMiddleware(Middleware):
                 self.cfg.server_base_url, self.queue.count(),
             )
             self._start_refresh_api()
+            self._start_shutdown_watcher()
         else:
             log.warning(
                 "%s loaded but disabled (server_base_url is empty). "
@@ -82,7 +88,7 @@ class QQImageFallbackMiddleware(Middleware):
         either the rewritten message (placeholder image) or the
         original message for any other case.
         """
-        if not self.cfg.enabled():
+        if not self.cfg.enabled() or self._should_stop():
             return message
 
         if not self._started:
@@ -116,13 +122,16 @@ class QQImageFallbackMiddleware(Middleware):
         Doing this in __init__ would be too early — coordinator may not
         yet be fully set up.
         """
+        if self._should_stop():
+            return
         with self._start_lock:
-            if self._started:
+            if self._started or self._should_stop():
                 return
             self.worker = RetryWorker(
                 cfg=self.cfg,
                 queue=self.queue,
                 edit_callback=self._deliver_edit,
+                should_stop=self._should_stop,
             )
             self.worker.start()
             self._started = True
@@ -131,18 +140,69 @@ class QQImageFallbackMiddleware(Middleware):
         """Optional EFB hook. Not abstract on Middleware, but if the
         framework invokes it we honour it.
         """
-        self._stop_refresh_api()
-        if self.worker is not None:
-            self.worker.stop()
-            self.worker.join(timeout=5)
-        if self._manual_refresh_thread is not None:
-            self._manual_refresh_thread.join(timeout=5)
+        self.stop()
+
+    def stop(self) -> None:
+        with self._stop_lock:
+            self._stopping.set()
+            self._stop_refresh_api()
+
+            worker = self.worker
+            manual_refresh_thread = self._manual_refresh_thread
+
+            if worker is not None:
+                worker.stop()
+
+            _join_thread(worker, timeout=5)
+            _join_thread(manual_refresh_thread, timeout=5)
+
+            if _threads_stopped(worker, manual_refresh_thread):
+                self._close_queue()
+            else:
+                log.warning(
+                    "qq image fallback shutdown timed out; "
+                    "leaving queue open until process exit"
+                )
+
+    def _close_queue(self) -> None:
+        if self._queue_closed:
+            return
         self.queue.close()
+        self._queue_closed = True
+
+    def _should_stop(self) -> bool:
+        if self._stopping.is_set():
+            return True
+        exit_event = _efb_exit_event()
+        return bool(exit_event is not None and exit_event.is_set())
+
+    def _start_shutdown_watcher(self) -> None:
+        exit_event = _efb_exit_event()
+        if exit_event is None:
+            return
+
+        if exit_event.is_set():
+            self.stop()
+            return
+
+        self._shutdown_watcher_thread = threading.Thread(
+            target=self._watch_efb_shutdown,
+            args=(exit_event,),
+            name="qqimg-fallback-shutdown-watch",
+            daemon=True,
+        )
+        self._shutdown_watcher_thread.start()
+
+    def _watch_efb_shutdown(self, exit_event: threading.Event) -> None:
+        while not self._stopping.is_set():
+            if exit_event.wait(0.5):
+                self.stop()
+                return
 
     # --- local refresh API ---------------------------------------------
 
     def _start_refresh_api(self) -> None:
-        if not self.cfg.refresh_api_enabled:
+        if not self.cfg.refresh_api_enabled or self._should_stop():
             return
 
         middleware = self
@@ -222,6 +282,8 @@ class QQImageFallbackMiddleware(Middleware):
                 (self.cfg.refresh_api_host, self.cfg.refresh_api_port),
                 RefreshHandler,
             )
+            self._refresh_server.daemon_threads = True
+            self._refresh_server.block_on_close = False
         except OSError:
             log.exception(
                 "failed to start refresh API on %s:%s",
@@ -231,6 +293,7 @@ class QQImageFallbackMiddleware(Middleware):
 
         self._refresh_server_thread = threading.Thread(
             target=self._refresh_server.serve_forever,
+            kwargs={"poll_interval": 0.2},
             name="qqimg-fallback-refresh-api",
             daemon=True,
         )
@@ -242,14 +305,19 @@ class QQImageFallbackMiddleware(Middleware):
         )
 
     def _stop_refresh_api(self) -> None:
-        if self._refresh_server is None:
+        server = self._refresh_server
+        server_thread = self._refresh_server_thread
+        if server is None:
             return
-        self._refresh_server.shutdown()
-        self._refresh_server.server_close()
-        if self._refresh_server_thread is not None:
-            self._refresh_server_thread.join(timeout=5)
+
         self._refresh_server = None
         self._refresh_server_thread = None
+        try:
+            server.shutdown()
+        finally:
+            server.server_close()
+        if server_thread is not None and server_thread is not threading.current_thread():
+            server_thread.join(timeout=5)
 
     def _refresh_api_authorized(self, query: str, headers) -> bool:
         token = self.cfg.refresh_api_token
@@ -262,7 +330,11 @@ class QQImageFallbackMiddleware(Middleware):
         return token in (query_token, header_token) or auth_header == bearer
 
     def _trigger_manual_refresh(self, hashes: Optional[list[str]] = None) -> bool:
+        if self._should_stop():
+            return False
         with self._manual_refresh_lock:
+            if self._should_stop():
+                return False
             if (
                 self._manual_refresh_thread is not None
                 and self._manual_refresh_thread.is_alive()
@@ -270,6 +342,8 @@ class QQImageFallbackMiddleware(Middleware):
                 return False
             if not self._started:
                 self._lazy_start()
+            if self.worker is None:
+                return False
 
             self._manual_refresh_thread = threading.Thread(
                 target=self._run_manual_refresh,
@@ -281,7 +355,7 @@ class QQImageFallbackMiddleware(Middleware):
             return True
 
     def _run_manual_refresh(self, hashes: Optional[list[str]]) -> None:
-        if self.worker is None:
+        if self.worker is None or self._should_stop():
             return
         try:
             if hashes is None:
@@ -316,11 +390,17 @@ class QQImageFallbackMiddleware(Middleware):
                 headers=self.cfg.request_headers,
             )
             if file is not None:
+                if self._should_stop():
+                    close_and_unlink(file)
+                    return message
                 log.info("sync fallback hit: hash=%s chat=%s msg=%s",
                          hash_, message.chat.uid, message.uid)
                 _attach_image(message, file)
                 return message
             log.debug("sync fallback miss: hash=%s", hash_)
+
+        if self._should_stop():
+            return message
 
         # Miss or skipped: placeholder + enqueue.
         _attach_image(message, placeholder_file())
@@ -361,6 +441,8 @@ class QQImageFallbackMiddleware(Middleware):
         """Called by RetryWorker when a fetch succeeds. Builds an edit
         Message and hands it to coordinator.send_message.
         """
+        if self._should_stop():
+            return False
         try:
             slave = coordinator.slaves.get(ModuleID(row.chat_module_id))
             if slave is None:
@@ -401,6 +483,29 @@ class QQImageFallbackMiddleware(Middleware):
 
 
 # --- helpers ----------------------------------------------------------
+
+
+def _efb_exit_event() -> Optional[threading.Event]:
+    module = sys.modules.get("ehforwarderbot.__main__")
+    event = getattr(module, "exit_event", None) if module is not None else None
+    if isinstance(event, threading.Event):
+        return event
+    return None
+
+
+def _join_thread(thread: Optional[threading.Thread], timeout: float) -> None:
+    if thread is None or thread is threading.current_thread():
+        return
+    if thread.is_alive():
+        thread.join(timeout=timeout)
+
+
+def _threads_stopped(*threads: Optional[threading.Thread]) -> bool:
+    current = threading.current_thread()
+    return all(
+        thread is None or (thread is not current and not thread.is_alive())
+        for thread in threads
+    )
 
 
 def _extract_url_from_text(text: str) -> Optional[str]:

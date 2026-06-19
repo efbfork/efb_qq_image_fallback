@@ -2,6 +2,8 @@ from collections import deque
 import importlib.util
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -69,6 +71,7 @@ PendingRow = db.PendingRow
 _fair_delivery_order = worker._fair_delivery_order
 _rate_limit_wait = worker._rate_limit_wait
 _worker_temp_budget = worker._worker_temp_budget
+RetryWorker = worker.RetryWorker
 
 
 def row(row_id: int, hash_: str, chat_uid: str) -> PendingRow:
@@ -122,6 +125,23 @@ class WorkerFairnessTests(unittest.TestCase):
         wait = _rate_limit_wait(timestamps, now=3.0, limit=2, window_seconds=10.0)
 
         self.assertEqual(wait, 8.0)
+
+    def test_sleep_honors_external_stop_callback(self) -> None:
+        stop = threading.Event()
+        worker = RetryWorker(
+            cfg=Config(),
+            queue=object(),
+            edit_callback=lambda _row, _file: True,
+            should_stop=stop.is_set,
+        )
+
+        thread = threading.Thread(target=worker._sleep, args=(30.0,))
+        thread.start()
+        time.sleep(0.05)
+        stop.set()
+        thread.join(timeout=1.0)
+
+        self.assertFalse(thread.is_alive())
 
 
 class ConfigTests(unittest.TestCase):

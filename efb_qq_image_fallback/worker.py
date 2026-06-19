@@ -24,6 +24,8 @@ EditCallback = Callable[[PendingRow, "object"], bool]
 """Takes (row, open_file) and returns True iff the edit was delivered
 successfully. Worker removes the DB row on True, reschedules on False."""
 
+StopCallback = Callable[[], bool]
+
 
 class RetryWorker(threading.Thread):
     def __init__(
@@ -31,12 +33,14 @@ class RetryWorker(threading.Thread):
         cfg: Config,
         queue: Queue,
         edit_callback: EditCallback,
+        should_stop: Optional[StopCallback] = None,
         name: str = "qqimg-fallback-worker",
     ):
         super().__init__(name=name, daemon=True)
         self.cfg = cfg
         self.queue = queue
         self.edit_callback = edit_callback
+        self.should_stop = should_stop
         self._stop_event = threading.Event()
         self._refresh_lock = threading.Lock()
         self._edit_times_global: deque[float] = deque()
@@ -47,7 +51,7 @@ class RetryWorker(threading.Thread):
 
     def run(self) -> None:
         log.info("retry worker started")
-        while not self._stop_event.is_set():
+        while not self._should_stop():
             try:
                 self._tick()
             except Exception:
@@ -58,11 +62,22 @@ class RetryWorker(threading.Thread):
 
     def _sleep(self, total_seconds: float) -> None:
         end = time.monotonic() + total_seconds
-        while not self._stop_event.is_set():
+        while not self._should_stop():
             left = end - time.monotonic()
             if left <= 0:
                 return
-            time.sleep(min(1.0, left))
+            self._stop_event.wait(min(1.0, left))
+
+    def _should_stop(self) -> bool:
+        if self._stop_event.is_set():
+            return True
+        if self.should_stop is None:
+            return False
+        try:
+            return bool(self.should_stop())
+        except Exception:
+            log.debug("worker stop callback failed", exc_info=True)
+            return False
 
     def _tick(self) -> None:
         if not self._refresh_lock.acquire(blocking=False):
@@ -122,7 +137,7 @@ class RetryWorker(threading.Thread):
 
         try:
             for h in sorted(by_hash):
-                if self._stop_event.is_set():
+                if self._should_stop():
                     break
                 group = by_hash[h]
                 url = build_url(self.cfg.server_base_url, h)
@@ -179,13 +194,13 @@ class RetryWorker(threading.Thread):
                 r for h in sorted(payloads) for r in by_hash[h]
             )
             for r in delivery_rows:
-                if self._stop_event.is_set():
+                if self._should_stop():
                     break
                 payload = payloads.get(r.hash)
                 if payload is None:
                     continue
                 self._wait_for_edit_slot(r)
-                if self._stop_event.is_set():
+                if self._should_stop():
                     break
 
                 try:
@@ -197,7 +212,7 @@ class RetryWorker(threading.Thread):
 
                 if ok:
                     self.queue.remove(r.id)
-                else:
+                elif not self._should_stop():
                     # Treat as transient: bump and reschedule
                     self._reschedule_one(r)
         finally:
@@ -227,7 +242,7 @@ class RetryWorker(threading.Thread):
         self.queue.reschedule(r.id, new_attempts, next_at)
 
     def _wait_for_edit_slot(self, row: PendingRow) -> None:
-        while not self._stop_event.is_set():
+        while not self._should_stop():
             now = time.monotonic()
             global_wait = _rate_limit_wait(
                 self._edit_times_global, now, int(self.cfg.edit_rate_limit),
@@ -249,7 +264,7 @@ class RetryWorker(threading.Thread):
                 "rate limiting fallback edits before chat=%s; waiting %.1fs",
                 row.chat_uid, wait_seconds,
             )
-            self._stop_event.wait(wait_seconds)
+            self._sleep(wait_seconds)
 
 
 def _group_by_hash(rows: list[PendingRow]) -> dict[str, list[PendingRow]]:
