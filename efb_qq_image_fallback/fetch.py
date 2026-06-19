@@ -6,6 +6,7 @@ optional arrival-time fetch from the middleware's process_message.
 from __future__ import annotations
 
 import logging
+import os
 import tempfile
 from typing import IO, Optional
 
@@ -14,34 +15,60 @@ import httpx
 log = logging.getLogger(__name__)
 
 
+class ResponseTooLarge(Exception):
+    pass
+
+
+def close_and_unlink(file: IO) -> None:
+    name = getattr(file, "name", None)
+    try:
+        file.close()
+    finally:
+        if isinstance(name, str):
+            try:
+                os.unlink(name)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                log.debug("failed to unlink temp file %s", name, exc_info=True)
+
+
 def build_url(server_base: str, hash_: str) -> str:
     base = server_base.rstrip("/")
     return f"{base}/{hash_[:2]}/{hash_[2:4]}/{hash_}"
 
 
-def _store_stream(resp: httpx.Response, max_bytes: int) -> Optional[IO]:
+def _store_stream(
+    resp: httpx.Response, max_bytes: int, raise_on_max_bytes: bool = False
+) -> Optional[IO]:
     tmp = tempfile.NamedTemporaryFile(prefix="qqimg-fb-", delete=False)
     total = 0
     try:
         for chunk in resp.iter_bytes():
             total += len(chunk)
             if max_bytes > 0 and total > max_bytes:
-                tmp.close()
+                close_and_unlink(tmp)
                 log.warning("fallback response exceeded max_bytes=%d", max_bytes)
+                if raise_on_max_bytes:
+                    raise ResponseTooLarge()
                 return None
             tmp.write(chunk)
         if total == 0:
-            tmp.close()
+            close_and_unlink(tmp)
             return None
         tmp.seek(0)
         return tmp
     except Exception:
-        tmp.close()
+        close_and_unlink(tmp)
         raise
 
 
 def fetch_sync(
-    url: str, timeout: float, max_bytes: int = 0, headers: Optional[dict] = None,
+    url: str,
+    timeout: float,
+    max_bytes: int = 0,
+    headers: Optional[dict] = None,
+    raise_on_max_bytes: bool = False,
 ) -> Optional[IO]:
     try:
         with httpx.Client(timeout=timeout, follow_redirects=True) as client:
@@ -52,7 +79,9 @@ def fetch_sync(
                 if resp.status_code != 200:
                     log.info("fallback HTTP %d for %s", resp.status_code, url)
                     return None
-                return _store_stream(resp, max_bytes)
+                return _store_stream(resp, max_bytes, raise_on_max_bytes)
+    except ResponseTooLarge:
+        raise
     except httpx.HTTPError as e:
         log.info("fallback fetch error for %s: %s", url, e)
         return None
@@ -70,16 +99,16 @@ async def _store_stream_async(
         async for chunk in resp.aiter_bytes():
             total += len(chunk)
             if max_bytes > 0 and total > max_bytes:
-                tmp.close()
+                close_and_unlink(tmp)
                 return None
             tmp.write(chunk)
         if total == 0:
-            tmp.close()
+            close_and_unlink(tmp)
             return None
         tmp.seek(0)
         return tmp
     except Exception:
-        tmp.close()
+        close_and_unlink(tmp)
         raise
 
 

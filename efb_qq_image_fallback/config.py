@@ -16,6 +16,7 @@ log = logging.getLogger(__name__)
 
 # 5 min, 1 h, 6 h, 1 d, 3 d, 7 d
 DEFAULT_SCHEDULE = [300, 3600, 21600, 86400, 259200, 604800]
+DEFAULT_WORKER_TEMP_BUDGET_BYTES = 500 * 1024 * 1024
 
 
 @dataclass
@@ -47,6 +48,16 @@ class Config:
 
     # If a fetched image exceeds this many bytes, drop it. 0 disables.
     max_bytes: int = 50 * 1024 * 1024
+
+    # Background fallback edit throttles. These keep retry traffic below
+    # the realtime Telegram send path during concentrated repair bursts.
+    edit_rate_limit: int = 5
+    edit_rate_window_seconds: float = 60.0
+    edit_per_chat_rate_limit: int = 2
+    edit_per_chat_rate_window_seconds: float = 60.0
+
+    # Maximum fetched payload bytes retained by one worker batch.
+    worker_temp_budget_bytes: int = DEFAULT_WORKER_TEMP_BUDGET_BYTES
 
     # HTTP headers to attach to the fallback request, e.g. for basic auth.
     request_headers: dict = field(default_factory=dict)
@@ -82,7 +93,10 @@ class Config:
         for k in (
             "server_base_url", "retry_schedule_seconds", "poll_interval_seconds",
             "sync_attempt_on_arrival", "sync_timeout_seconds", "worker_timeout_seconds",
-            "max_bytes", "request_headers", "slave_module_ids", "master_module_id",
+            "max_bytes", "edit_rate_limit", "edit_rate_window_seconds",
+            "edit_per_chat_rate_limit", "edit_per_chat_rate_window_seconds",
+            "worker_temp_budget_bytes", "request_headers", "slave_module_ids",
+            "master_module_id",
             "refresh_api_enabled", "refresh_api_host", "refresh_api_port",
             "refresh_api_token",
         ):

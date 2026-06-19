@@ -185,6 +185,14 @@ class Queue:
             )
             self._con.commit()
 
+    def defer(self, row_id: int, next_try_at: float) -> None:
+        with self._lock:
+            self._con.execute(
+                "UPDATE pending SET next_try_at = ? WHERE id = ?",
+                (next_try_at, row_id),
+            )
+            self._con.commit()
+
     def remove(self, row_id: int) -> None:
         with self._lock:
             self._con.execute("DELETE FROM pending WHERE id = ?", (row_id,))

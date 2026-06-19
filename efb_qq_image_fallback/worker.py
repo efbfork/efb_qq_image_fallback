@@ -7,19 +7,17 @@ emits edit messages via coordinator.send_message.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
-from collections import deque
+from collections import defaultdict, deque
 from typing import Callable, Optional
 
-from .config import Config
+from .config import DEFAULT_WORKER_TEMP_BUDGET_BYTES, Config
 from .db import PendingRow, Queue
-from .fetch import build_url, fetch_sync
+from .fetch import ResponseTooLarge, build_url, close_and_unlink, fetch_sync
 
 log = logging.getLogger(__name__)
-
-EDIT_RATE_LIMIT = 5
-EDIT_RATE_WINDOW_SECONDS = 60.0
 
 
 EditCallback = Callable[[PendingRow, "object"], bool]
@@ -42,6 +40,7 @@ class RetryWorker(threading.Thread):
         self._stop_event = threading.Event()
         self._refresh_lock = threading.Lock()
         self._edit_times_global: deque[float] = deque()
+        self._edit_times_by_chat: dict[str, deque[float]] = defaultdict(deque)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -117,70 +116,102 @@ class RetryWorker(threading.Thread):
         if not rows:
             return
 
-        # Group by hash so we only fetch each hash once per tick.
-        by_hash: dict[str, list[PendingRow]] = {}
-        for r in rows:
-            by_hash.setdefault(r.hash, []).append(r)
+        by_hash = _group_by_hash(rows)
+        payloads: dict[str, object] = {}
+        retained_bytes = 0
 
-        for h, group in by_hash.items():
-            if self._stop_event.is_set():
-                break
-            url = build_url(self.cfg.server_base_url, h)
-            file = fetch_sync(
-                url,
-                timeout=self.cfg.worker_timeout_seconds,
-                max_bytes=self.cfg.max_bytes,
-                headers=self.cfg.request_headers,
-            )
-            if file is None:
-                if reschedule_misses:
-                    self._reschedule_all(group)
-                continue
-
-            # Success: the same bytes go out to every row in the group.
-            # We close() after each callback so subsequent rows need a
-            # fresh handle each time. Rather than re-fetching, we buffer
-            # the bytes.
-            try:
-                data = file.read()
-            finally:
-                try:
-                    file.close()
-                except Exception:
-                    pass
-
-            for r in group:
+        try:
+            for h in sorted(by_hash):
                 if self._stop_event.is_set():
                     break
+                group = by_hash[h]
+                url = build_url(self.cfg.server_base_url, h)
+                budget = _worker_temp_budget(self.cfg)
+                fetch_max_bytes = int(self.cfg.max_bytes)
+                budget_limited_fetch = False
+                if budget > 0:
+                    remaining_budget = max(0, budget - retained_bytes)
+                    if remaining_budget <= 0:
+                        log.info(
+                            "worker temp budget exhausted before hash=%s "
+                            "retained=%d budget=%d; deferring %d rows",
+                            h, retained_bytes, budget, len(group),
+                        )
+                        self._defer_all(group)
+                        continue
+                    if fetch_max_bytes <= 0:
+                        fetch_max_bytes = remaining_budget
+                        budget_limited_fetch = True
+                    else:
+                        budget_limited_fetch = remaining_budget < fetch_max_bytes
+                        fetch_max_bytes = min(fetch_max_bytes, remaining_budget)
+                try:
+                    file = fetch_sync(
+                        url,
+                        timeout=self.cfg.worker_timeout_seconds,
+                        max_bytes=fetch_max_bytes,
+                        headers=self.cfg.request_headers,
+                        raise_on_max_bytes=budget_limited_fetch,
+                    )
+                except ResponseTooLarge:
+                    self._defer_all(group)
+                    continue
+                if file is None:
+                    if reschedule_misses:
+                        self._reschedule_all(group)
+                    continue
+
+                payload_size = _file_size(file)
+                if budget > 0 and retained_bytes + payload_size > budget:
+                    log.info(
+                        "worker temp budget would be exceeded for hash=%s "
+                        "size=%d retained=%d budget=%d; deferring %d rows",
+                        h, payload_size, retained_bytes, budget, len(group),
+                    )
+                    close_and_unlink(file)
+                    self._defer_all(group)
+                    continue
+
+                retained_bytes += payload_size
+                payloads[h] = file
+
+            delivery_rows = _fair_delivery_order(
+                r for h in sorted(payloads) for r in by_hash[h]
+            )
+            for r in delivery_rows:
+                if self._stop_event.is_set():
+                    break
+                payload = payloads.get(r.hash)
+                if payload is None:
+                    continue
                 self._wait_for_edit_slot(r)
                 if self._stop_event.is_set():
                     break
-                import tempfile
-                tmp = tempfile.NamedTemporaryFile(
-                    prefix="qqimg-fb-", delete=False
-                )
-                tmp.write(data)
-                tmp.seek(0)
+
                 try:
-                    ok = self.edit_callback(r, tmp)
+                    with open(payload.name, "rb") as fresh_file:
+                        ok = self.edit_callback(r, fresh_file)
                 except Exception:
                     log.exception("edit callback raised for row %s", r.id)
                     ok = False
-                finally:
-                    try:
-                        tmp.close()
-                    except Exception:
-                        pass
 
                 if ok:
                     self.queue.remove(r.id)
                 else:
                     # Treat as transient: bump and reschedule
                     self._reschedule_one(r)
+        finally:
+            for file in payloads.values():
+                close_and_unlink(file)
 
     def _reschedule_all(self, rows: list[PendingRow]) -> None:
         for r in rows:
             self._reschedule_one(r)
+
+    def _defer_all(self, rows: list[PendingRow]) -> None:
+        next_at = time.time() + max(1, int(self.cfg.poll_interval_seconds))
+        for r in rows:
+            self.queue.defer(r.id, next_at)
 
     def _reschedule_one(self, r: PendingRow) -> None:
         new_attempts = r.attempts + 1
@@ -198,19 +229,81 @@ class RetryWorker(threading.Thread):
     def _wait_for_edit_slot(self, row: PendingRow) -> None:
         while not self._stop_event.is_set():
             now = time.monotonic()
-            wait_seconds = _rate_limit_wait(
-                self._edit_times_global, now, EDIT_RATE_LIMIT,
-                EDIT_RATE_WINDOW_SECONDS,
+            global_wait = _rate_limit_wait(
+                self._edit_times_global, now, int(self.cfg.edit_rate_limit),
+                float(self.cfg.edit_rate_window_seconds),
             )
+            chat_key = _chat_key(row)
+            chat_wait = _rate_limit_wait(
+                self._edit_times_by_chat[chat_key], now,
+                int(self.cfg.edit_per_chat_rate_limit),
+                float(self.cfg.edit_per_chat_rate_window_seconds),
+            )
+            wait_seconds = max(global_wait, chat_wait)
             if wait_seconds <= 0:
                 self._edit_times_global.append(now)
+                self._edit_times_by_chat[chat_key].append(now)
                 return
 
             log.info(
-                "rate limiting edits globally before chat=%s; waiting %.1fs",
+                "rate limiting fallback edits before chat=%s; waiting %.1fs",
                 row.chat_uid, wait_seconds,
             )
             self._stop_event.wait(wait_seconds)
+
+
+def _group_by_hash(rows: list[PendingRow]) -> dict[str, list[PendingRow]]:
+    by_hash: dict[str, list[PendingRow]] = {}
+    for row in rows:
+        by_hash.setdefault(row.hash, []).append(row)
+    return by_hash
+
+
+def _fair_delivery_order(rows) -> list[PendingRow]:
+    by_chat: dict[str, deque[PendingRow]] = defaultdict(deque)
+    for row in sorted(rows, key=lambda r: (r.hash, r.next_try_at, r.id)):
+        by_chat[_chat_key(row)].append(row)
+
+    chats = deque(
+        sorted(
+            by_chat,
+            key=lambda chat: (
+                by_chat[chat][0].next_try_at,
+                by_chat[chat][0].hash,
+                chat,
+            ),
+        )
+    )
+    ordered: list[PendingRow] = []
+    while chats:
+        chat = chats.popleft()
+        chat_rows = by_chat[chat]
+        ordered.append(chat_rows.popleft())
+        if chat_rows:
+            chats.append(chat)
+    return ordered
+
+
+def _chat_key(row: PendingRow) -> str:
+    return f"{row.chat_module_id}:{row.chat_uid}"
+
+
+def _file_size(file) -> int:
+    try:
+        return os.fstat(file.fileno()).st_size
+    except Exception:
+        pos = file.tell()
+        file.seek(0, os.SEEK_END)
+        size = file.tell()
+        file.seek(pos)
+        return size
+
+
+def _worker_temp_budget(cfg: Config) -> int:
+    budget = int(cfg.worker_temp_budget_bytes)
+    if budget <= 0:
+        return DEFAULT_WORKER_TEMP_BUDGET_BYTES
+    return budget
 
 
 def _rate_limit_wait(
@@ -219,6 +312,9 @@ def _rate_limit_wait(
     limit: int,
     window_seconds: float,
 ) -> float:
+    if limit <= 0 or window_seconds <= 0:
+        timestamps.clear()
+        return 0.0
     while timestamps and now - timestamps[0] >= window_seconds:
         timestamps.popleft()
     if len(timestamps) < limit:

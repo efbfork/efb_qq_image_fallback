@@ -31,6 +31,16 @@ worker_timeout_seconds: 15.0
 # Reject fetched images larger than this (bytes). 0 disables the limit.
 max_bytes: 52428800   # 50 MiB
 
+# Background fallback edit throttles. These keep queued repair edits below
+# normal Telegram send capacity during large recovery bursts.
+edit_rate_limit: 5
+edit_rate_window_seconds: 60.0
+edit_per_chat_rate_limit: 2
+edit_per_chat_rate_window_seconds: 60.0
+
+# Maximum fetched payload bytes retained by one worker batch.
+worker_temp_budget_bytes: 524288000   # 500 MiB
+
 # Extra HTTP headers for fallback requests (e.g. a simple shared token).
 request_headers: {}
 # request_headers:
