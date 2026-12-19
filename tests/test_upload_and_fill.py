@@ -164,6 +164,26 @@ class MiddlewareFillTests(unittest.TestCase):
 
         self.assertEqual(self.mw.uploader.submitted, [])
 
+    def test_upload_error_does_not_stop_message(self):
+        self.mw.uploader.submit = lambda *_: 1 / 0
+        msg = message(MsgType.Image, filename=f"{IMAGE_MD5}.image.png",
+                      path=self.image_file())
+
+        with self.assertLogs(middleware_module.log, "ERROR"):
+            out = self.mw.process_message(msg)
+        msg.file.close()
+
+        self.assertIs(out, msg)
+
+    def test_unreadable_password_file_disables_uploads(self):
+        pw = self.dir / "password"
+        pw.write_bytes(b"\xff\xfe not utf-8")
+        self.mw.cfg.upload_webdav_url = "https://dav.example.com/dav"
+        self.mw.cfg.upload_password_file = str(pw)
+
+        with self.assertLogs(middleware_module.log, "ERROR"):
+            self.assertIsNone(self.mw._make_uploader())
+
 
 class FakeWebDAV(BaseHTTPRequestHandler):
     files: ClassVar[dict] = {}

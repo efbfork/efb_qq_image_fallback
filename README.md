@@ -142,10 +142,11 @@ sqlite3 ~/.ehforwarderbot/profiles/default/qqimg.fallback/queue.sqlite \
 - **Recovered images are replies**. A text message cannot be turned into
   an image, so the real image is a new message replying to the failure
   text. The master must support replies to slave messages (ETM does).
-- **Hash must be extractable from the URL**. gchatpic_new, offpic_new,
-  and bare-hex URLs all work. NT-new URLs (`multimedia.nt.qq.com.cn`)
-  don't embed the hash, but per the project design, those shouldn't be
-  failing in the first place.
+- **Hash must be extractable**. The slave's `<md5>.image` filename is
+  used first; otherwise the hash is taken from the URL in the failure
+  text. gchatpic_new, offpic_new, and bare-hex URLs all work. NT-new URLs
+  (`multimedia.nt.qq.com.cn`) don't embed the hash, so they can only be
+  matched through the filename.
 - **Retries have no jitter**. If your server goes down and many messages
   enqueue with the same `first_seen + delay`, they'll all tick at once.
   Fine at this scale (tens of retries per hour peak), but worth noting.
