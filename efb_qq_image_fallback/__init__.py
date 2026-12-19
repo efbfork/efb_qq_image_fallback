@@ -105,7 +105,10 @@ class QQImageFallbackMiddleware(Middleware):
                 return message
 
         if message.type in (MsgType.Image, MsgType.Animation):
-            self._handle_good_image(message)
+            try:
+                self._handle_good_image(message)
+            except Exception:
+                log.exception("good image handling failed; passing message on")
             return message
 
         # Filter: only messages that look like the slave's image-failure text.
@@ -155,7 +158,7 @@ class QQImageFallbackMiddleware(Middleware):
             return None
         try:
             password = self.cfg.upload_password()
-        except OSError:
+        except Exception:
             log.exception("cannot read upload password; uploads disabled")
             return None
         if self.cfg.upload_user and not password:
