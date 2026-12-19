@@ -2,29 +2,39 @@
 
 EFB middleware that recovers QQ images which the go-cqhttp slave failed
 to download, by fetching them from a hash-addressed fallback server that
-you populate from PC's NTQQ image cache.
+you populate from PC's NTQQ image cache, and optionally by uploading
+every QQ image the bridge receives to that server.
 
 ## What it does
 
-1. The QQ slave fails to download some image, and emits a failure-text
-   message containing the original URL.
-2. This middleware detects the failure marker, extracts the 32-hex MD5
-   hash out of the URL, and tries a synchronous GET against to fallback
-   server (`{server_base}/{hash[:2]}/{hash[2:4]}/{hash}`).
+1. The QQ slave fails to download some image and emits a failure-text
+   message. The image MD5 comes from the message filename
+   (`<md5>.image`, as the slave names QQ images) or, failing that, from a
+   URL in the text.
+2. The middleware tries a synchronous GET against the fallback server
+   (`{server_base}/{hash[:2]}/{hash[2:4]}/{hash}`).
 3. **Hit**: the failure message is rewritten in place into a real
    `MsgType.Image` before it reaches the master. The user sees the real
    image arrive on time.
-4. **Miss**: the failure message is rewritten into a placeholder image
-   (a small grey PNG) so the master records an image-type message. The
-   (hash, msg-uid, chat) is persisted in SQLite.
-5. A background worker re-tries misses on a configurable schedule
-   (default: 5 min, 1 h, 6 h, 1 d, 3 d, 7 d). On hit, it delivers a
-   `Message` with `edit=True, edit_media=True` via
-   `coordinator.send_message`, which tells the master to replace the
-   placeholder with the real image (e.g. Telegram's `editMessageMedia`).
-   If the optional local refresh API is enabled, your uploader can also
-   trigger an immediate full refresh after uploading new files.
+4. **Miss**: the failure text is left as it is and (hash, msg-uid,
+   chat) is persisted in SQLite.
+5. The image is sent later as a reply quoting the failure text, when
+   either happens first:
+   - the same image (same MD5) arrives fine in any chat; the middleware
+     keeps a copy of it and the worker sends it on its next poll;
+   - a background retry finds it on the fallback server (default
+     schedule: 5 min, 1 h, 6 h, 1 d, 3 d, 7 d), or your uploader calls
+     the optional local refresh API.
+   Queue rows from older versions point at a grey placeholder image;
+   those are still edited in place (`edit=True, edit_media=True`).
 6. After the last scheduled attempt, the entry is dropped.
+
+If uploads are configured, every QQ image that arrives fine is also
+copied and queued for upload in a background thread: HEAD on the public
+URL first (skip if present), then a WebDAV PUT, creating the two parent
+collections with MKCOL when the server answers 409. Images whose content
+MD5 does not match the name are not uploaded. Counts of received,
+stored, skipped and failed uploads are logged every 15 minutes.
 
 ## Dependencies
 
@@ -58,6 +68,10 @@ pip install -e .
 
 Restart EFB.
 
+The slave must name failed images after their MD5 (`filename =
+"<md5>.image"`); otherwise only failure texts that contain a QQ URL with
+the hash can be recovered.
+
 ## Configuration
 
 See `config.example.yaml`. The minimum required setting is
@@ -66,6 +80,23 @@ See `config.example.yaml`. The minimum required setting is
 The retry schedule is a plain list of offsets in seconds from the time
 the failure was first enqueued. To disable background retries entirely
 (only attempt the synchronous fetch on arrival), set it to `[]`.
+
+### Uploading received images
+
+```yaml
+upload_webdav_url: "http://nas.example:5244/dav"
+upload_base_path: ""          # path under the WebDAV root, if any
+upload_user: "qqimg-upload"
+upload_password_file: "~/.config/qqimg-upload.env"
+```
+
+Files are written to `{upload_webdav_url}/{upload_base_path}/{h[:2]}/{h[2:4]}/{h}`
+and must be served at `{server_base_url}/{h[:2]}/{h[2:4]}/{h}`. The
+password is never put in `config.yaml`: `upload_password_file` (mode 600)
+holds either the bare password or a line `QQIMG_WEBDAV_PASSWORD=...`;
+without it the `QQIMG_WEBDAV_PASSWORD` environment variable is used.
+Uploads wait in a bounded in-memory queue of 200 images; when it is full,
+new images are not uploaded (counted as failed).
 
 ### Local refresh API
 
@@ -108,12 +139,9 @@ sqlite3 ~/.ehforwarderbot/profiles/default/qqimg.fallback/queue.sqlite \
 
 ## Limitations
 
-- **Master must support media-edit**. Telegram (ETM) does. The framework
-  sets `edit_media=True` and `edit=True`; the master is responsible for
-  mapping that to `editMessageMedia` or its equivalent. If your master
-  can't edit a media message, the placeholder will persist and the real
-  image will never replace it. In that case set the schedule to `[]` so
-  the placeholder isn't retried pointlessly.
+- **Recovered images are replies**. A text message cannot be turned into
+  an image, so the real image is a new message replying to the failure
+  text. The master must support replies to slave messages (ETM does).
 - **Hash must be extractable from the URL**. gchatpic_new, offpic_new,
   and bare-hex URLs all work. NT-new URLs (`multimedia.nt.qq.com.cn`)
   don't embed the hash, but per the project design, those shouldn't be
@@ -128,12 +156,12 @@ sqlite3 ~/.ehforwarderbot/profiles/default/qqimg.fallback/queue.sqlite \
 written the config yet. Check the log for the exact path it's looking
 at, and create the file there.
 
-**Placeholder appears but never gets replaced**: check the worker log.
+**Failure text never gets the image**: check the worker log.
 Common causes: (1) server URL wrong or server down, (2) hash not on the
-server yet (your PC sync hasn't seen this image), (3) master doesn't
-support media-edit — enable trace logging on the master to confirm.
+server yet (nobody has uploaded this image), (3) the slave does not put
+the MD5 in the failure message's filename.
 
-**Edits never arrive at master**: the worker log will show
-`delivered edit ...` on success. If it's showing that but the master
+**Replies never arrive at master**: the worker log will show
+`delivered reply ...` on success. If it's showing that but the master
 isn't reflecting it, the master's edit plumbing is the issue, not this
 middleware's.

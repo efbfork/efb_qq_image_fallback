@@ -24,6 +24,7 @@ if "ehforwarderbot" not in sys.modules:
     class MsgType:
         Text = "text"
         Image = "image"
+        Animation = "animation"
 
     class Status:
         pass
@@ -81,7 +82,9 @@ if "yaml" not in sys.modules:
     sys.modules["yaml"] = yaml_stub
 
 
-if "httpx" not in sys.modules:
+try:
+    import httpx  # noqa: F401
+except ImportError:
     httpx_stub = types.ModuleType("httpx")
     httpx_stub.HTTPError = Exception
     httpx_stub.Client = object
@@ -105,7 +108,7 @@ load_module("config")
 load_module("db")
 load_module("fetch")
 load_module("hash_extract")
-load_module("placeholder")
+load_module("upload")
 load_module("worker")
 middleware_module = load_module("__init__")
 

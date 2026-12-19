@@ -40,7 +40,9 @@ if "yaml" not in sys.modules:
     yaml_stub.safe_load = safe_load
     sys.modules["yaml"] = yaml_stub
 
-if "httpx" not in sys.modules:
+try:
+    import httpx  # noqa: F401
+except ImportError:
     httpx_stub = types.ModuleType("httpx")
     httpx_stub.HTTPError = Exception
     httpx_stub.Client = object
@@ -63,6 +65,7 @@ def load_module(name: str):
 config = load_module("config")
 db = load_module("db")
 load_module("fetch")
+load_module("upload")
 worker = load_module("worker")
 
 Config = config.Config

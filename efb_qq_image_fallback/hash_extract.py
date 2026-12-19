@@ -64,3 +64,16 @@ def extract_hash_from_text(text: str) -> Optional[str]:
         # Maybe the hash is just sitting in the text (defensive)
         return extract_hash_from_url(text)
     return extract_hash_from_url(m.group(0))
+
+
+# The go-cqhttp slave names QQ images after their MD5: "<md5>.image" on a
+# failed download, "<md5>.image.<ext>" on a good one.
+_FILENAME_MD5 = re.compile(r"^([0-9A-Fa-f]{32})\.image(?:\.|$)")
+
+
+def extract_hash_from_filename(filename: str | None) -> str | None:
+    """Return the lowercase QQ image MD5 from a slave filename, or None."""
+    if not filename:
+        return None
+    m = _FILENAME_MD5.match(filename)
+    return m.group(1).lower() if m else None

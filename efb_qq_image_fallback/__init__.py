@@ -1,9 +1,11 @@
 """efb-qq-image-fallback-middleware
 
 EFB middleware that recovers images which the QQ slave failed to
-download. Recognises the slave's failure-text marker, replaces it
-with a placeholder image, and schedules retry fetches against a
-hash-addressed fallback HTTP server.
+download. Recognises the slave's failure-text marker, tries a
+hash-addressed fallback HTTP server, and otherwise remembers the image
+MD5 so the real image can be sent later: when the same image arrives
+fine in any chat, or appears on the fallback server. Optionally uploads
+every received QQ image to that server.
 
 Config: ~/.ehforwarderbot/profiles/<profile>/qqimg.fallback/config.yaml
 """
@@ -14,6 +16,7 @@ import logging
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
@@ -25,8 +28,8 @@ from ehforwarderbot.utils import get_config_path, get_data_path
 from .config import Config
 from .db import PendingRow, Queue
 from .fetch import build_url, close_and_unlink, fetch_sync
-from .hash_extract import extract_hash_from_text
-from .placeholder import placeholder_file
+from .hash_extract import extract_hash_from_filename, extract_hash_from_text
+from .upload import Uploader, copy_to_temp, unlink_quietly
 from .worker import RetryWorker
 
 __version__ = "0.1.0"
@@ -56,6 +59,7 @@ class QQImageFallbackMiddleware(Middleware):
         self.queue = Queue(db_path)
 
         self.worker: Optional[RetryWorker] = None
+        self.uploader: Uploader | None = None
         self._started = False
         self._start_lock = threading.Lock()
         self._stop_lock = threading.Lock()
@@ -84,9 +88,10 @@ class QQImageFallbackMiddleware(Middleware):
     # --- framework hooks ------------------------------------------------
 
     def process_message(self, message: Message) -> Optional[Message]:
-        """Intercept image-failure messages from the QQ slave; return
-        either the rewritten message (placeholder image) or the
-        original message for any other case.
+        """Watch QQ slave images: upload good ones and use them to fill
+        earlier failures; for image-failure text, try the fallback
+        server or remember the hash. Returns the message, rewritten
+        into the real image only on an arrival-time fallback hit.
         """
         if not self.cfg.enabled() or self._should_stop():
             return message
@@ -94,23 +99,29 @@ class QQImageFallbackMiddleware(Middleware):
         if not self._started:
             self._lazy_start()
 
-        # Filter: only slave-originating messages that look like the
-        # slave's image-failure text.
-        if message.type != MsgType.Text:
-            return message
-        if not message.text or not any(m in message.text for m in _FAIL_MARKERS):
-            return message
         if self.cfg.slave_module_ids:
             chan = getattr(message.chat, "module_id", None)
             if chan and chan not in self.cfg.slave_module_ids:
                 return message
 
-        hash_ = extract_hash_from_text(message.text)
+        if message.type in (MsgType.Image, MsgType.Animation):
+            self._handle_good_image(message)
+            return message
+
+        # Filter: only messages that look like the slave's image-failure text.
+        if message.type != MsgType.Text:
+            return message
+        if not message.text or not any(m in message.text for m in _FAIL_MARKERS):
+            return message
+
+        hash_ = extract_hash_from_filename(
+            getattr(message, "filename", None)
+        ) or extract_hash_from_text(message.text)
         if not hash_:
             log.debug("failure text seen but no hash extractable: %r", message.text)
             return message
 
-        return self._rewrite_as_placeholder(message, hash_)
+        return self._handle_failure(message, hash_)
 
     def process_status(self, status: Status) -> Optional[Status]:
         return status
@@ -134,7 +145,23 @@ class QQImageFallbackMiddleware(Middleware):
                 should_stop=self._should_stop,
             )
             self.worker.start()
+            self.uploader = self._make_uploader()
+            if self.uploader is not None:
+                self.uploader.start()
             self._started = True
+
+    def _make_uploader(self) -> Uploader | None:
+        if not self.cfg.upload_enabled():
+            return None
+        try:
+            password = self.cfg.upload_password()
+        except OSError:
+            log.exception("cannot read upload password; uploads disabled")
+            return None
+        if self.cfg.upload_user and not password:
+            log.warning("upload_user is set but no password found; uploads disabled")
+            return None
+        return Uploader(self.cfg, password, should_stop=self._should_stop)
 
     def stop_polling(self) -> None:
         """Optional EFB hook. Not abstract on Middleware, but if the
@@ -148,12 +175,16 @@ class QQImageFallbackMiddleware(Middleware):
             self._stop_refresh_api()
 
             worker = self.worker
+            uploader = self.uploader
             manual_refresh_thread = self._manual_refresh_thread
 
             if worker is not None:
                 worker.stop()
+            if uploader is not None:
+                uploader.stop()
 
             _join_thread(worker, timeout=5)
+            _join_thread(uploader, timeout=5)
             _join_thread(manual_refresh_thread, timeout=5)
 
             if _threads_stopped(worker, manual_refresh_thread):
@@ -365,12 +396,36 @@ class QQImageFallbackMiddleware(Middleware):
         except Exception:
             log.exception("manual refresh failed")
 
-    # --- rewrite path ---------------------------------------------------
+    # --- good images ---------------------------------------------------
 
-    def _rewrite_as_placeholder(self, message: Message, hash_: str) -> Message:
-        """Replace the failure text with a placeholder image and enqueue
-        a retry. If sync_attempt_on_arrival is on, try the fallback
-        server once before falling back to the placeholder.
+    def _handle_good_image(self, message: Message) -> None:
+        """Queue a QQ image for upload, and if failures with the same
+        hash are pending, hand a copy to the worker to fill them."""
+        hash_ = extract_hash_from_filename(getattr(message, "filename", None))
+        file = getattr(message, "file", None)
+        if not hash_ or file is None:
+            return
+        src_path = getattr(message, "path", None) or getattr(file, "name", None)
+        if not isinstance(src_path, (str, Path)):
+            return
+        src_path = str(src_path)
+
+        worker = self.worker
+        if worker is not None and self.queue.has_hash(hash_):
+            copy = copy_to_temp(src_path)
+            if copy is not None and not worker.offer_file(hash_, copy):
+                unlink_quietly(copy)
+                log.info("fill queue full; hash=%s left to scheduled retries", hash_)
+
+        if self.uploader is not None:
+            self.uploader.submit(hash_, src_path)
+
+    # --- failure path ---------------------------------------------------
+
+    def _handle_failure(self, message: Message, hash_: str) -> Message:
+        """Try the fallback server once (if enabled); on a hit the failure
+        text becomes the real image. On a miss the text stays as it is
+        and the hash is queued, so the image can be sent as a reply later.
         """
         original_url = _extract_url_from_text(message.text)
         original_text = message.text or ""
@@ -402,15 +457,9 @@ class QQImageFallbackMiddleware(Middleware):
         if self._should_stop():
             return message
 
-        # Miss or skipped: placeholder + enqueue.
-        _attach_image(message, placeholder_file())
-
         delay = self.cfg.next_delay(0)
         if delay is None:
-            # Empty schedule → no retries. Ship the placeholder and
-            # stop there. At least the master no longer shows a text
-            # error; the user can still open the original URL.
-            log.debug("retry schedule empty; shipping placeholder only")
+            log.debug("retry schedule empty; not queueing hash=%s", hash_)
             return message
 
         import time as _t
@@ -427,6 +476,7 @@ class QQImageFallbackMiddleware(Middleware):
             author_kind=author_kind,
             original_url=original_url,
             first_try_at=_t.time() + delay,
+            kind="text",
         )
         if inserted:
             log.info(
@@ -438,8 +488,9 @@ class QQImageFallbackMiddleware(Middleware):
     # --- edit delivery (called from worker thread) ----------------------
 
     def _deliver_edit(self, row: PendingRow, fresh_file) -> bool:
-        """Called by RetryWorker when a fetch succeeds. Builds an edit
-        Message and hands it to coordinator.send_message.
+        """Called by RetryWorker with the recovered image. A placeholder
+        image is edited in place; a failure text gets the image as a
+        reply quoting it (a text message cannot become an image).
         """
         if self._should_stop():
             return False
@@ -461,19 +512,31 @@ class QQImageFallbackMiddleware(Middleware):
                 )
                 return False
 
+            author = _resolve_author(chat, row)
             edit = Message()
             edit.chat = chat
-            edit.author = _resolve_author(chat, row)
-            edit.uid = row.msg_uid
+            edit.author = author
             edit.text = ""
             _attach_image(edit, fresh_file, filename_stem=row.hash)
-            edit.edit = True
-            edit.edit_media = True
             edit.deliver_to = coordinator.master
+            if row.kind == "text":
+                target = Message()
+                target.chat = chat
+                target.author = author
+                target.uid = row.msg_uid
+                target.type = MsgType.Text
+                target.text = row.message_text
+                edit.uid = f"{row.msg_uid}.fill"
+                edit.target = target
+            else:
+                edit.uid = row.msg_uid
+                edit.edit = True
+                edit.edit_media = True
 
             coordinator.send_message(edit)
             log.info(
-                "delivered edit hash=%s msg=%s chat=%s",
+                "delivered %s hash=%s msg=%s chat=%s",
+                "reply" if row.kind == "text" else "edit",
                 row.hash, row.msg_uid, row.chat_uid,
             )
             return True
@@ -533,6 +596,8 @@ def _attach_image(message: Message, file, filename_stem: str = "qqfallback") -> 
     message.mime = mime
     ext = (mime.split("/")[-1] if "/" in mime else "bin")
     message.filename = f"{filename_stem}.{ext}"
+    if "gif" in mime:
+        message.type = MsgType.Animation
 
 
 def _author_info(author) -> tuple[Optional[str], Optional[str], Optional[str], str]:

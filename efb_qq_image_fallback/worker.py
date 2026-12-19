@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import queue as stdqueue
 import threading
 import time
 from collections import defaultdict, deque
@@ -16,6 +17,7 @@ from typing import Callable, Optional
 from .config import DEFAULT_WORKER_TEMP_BUDGET_BYTES, Config
 from .db import PendingRow, Queue
 from .fetch import ResponseTooLarge, build_url, close_and_unlink, fetch_sync
+from .upload import unlink_quietly
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +27,9 @@ EditCallback = Callable[[PendingRow, "object"], bool]
 successfully. Worker removes the DB row on True, reschedules on False."""
 
 StopCallback = Callable[[], bool]
+
+# Copies of later good arrivals waiting to fill pending rows.
+_LOCAL_FILES_QUEUE_SIZE = 100
 
 
 class RetryWorker(threading.Thread):
@@ -45,9 +50,22 @@ class RetryWorker(threading.Thread):
         self._refresh_lock = threading.Lock()
         self._edit_times_global: deque[float] = deque()
         self._edit_times_by_chat: dict[str, deque[float]] = defaultdict(deque)
+        self._local_files: stdqueue.Queue[tuple[str, str]] = stdqueue.Queue(
+            maxsize=_LOCAL_FILES_QUEUE_SIZE
+        )
 
     def stop(self) -> None:
         self._stop_event.set()
+
+    def offer_file(self, hash_: str, path: str) -> bool:
+        """Hand over a local copy of an image that arrived fine, to fill
+        pending rows with the same hash on the next tick. The worker
+        deletes the file. Returns False (caller keeps the file) if full."""
+        try:
+            self._local_files.put_nowait((hash_, path))
+            return True
+        except stdqueue.Full:
+            return False
 
     def run(self) -> None:
         log.info("retry worker started")
@@ -58,6 +76,12 @@ class RetryWorker(threading.Thread):
                 log.exception("unexpected error in worker tick")
             # Sleep in small slices so stop() is responsive
             self._sleep(self.cfg.poll_interval_seconds)
+        while True:
+            try:
+                _, path = self._local_files.get_nowait()
+            except stdqueue.Empty:
+                break
+            unlink_quietly(path)
         log.info("retry worker stopped")
 
     def _sleep(self, total_seconds: float) -> None:
@@ -84,6 +108,7 @@ class RetryWorker(threading.Thread):
             log.debug("worker: refresh already running; skipping scheduled tick")
             return
         try:
+            self._fill_from_local_files()
             rows = self.queue.due(limit=100)
             if not rows:
                 return
@@ -91,6 +116,23 @@ class RetryWorker(threading.Thread):
             self._process_rows(rows, reschedule_misses=True)
         finally:
             self._refresh_lock.release()
+
+    def _fill_from_local_files(self) -> None:
+        while not self._should_stop():
+            try:
+                hash_, path = self._local_files.get_nowait()
+            except stdqueue.Empty:
+                return
+            try:
+                rows = self.queue.pending_by_hashes([hash_])
+                if rows:
+                    log.info(
+                        "filling %d pending entries for hash=%s from a later copy",
+                        len(rows), hash_,
+                    )
+                    self._deliver_rows(rows, {hash_: path})
+            finally:
+                unlink_quietly(path)
 
     def refresh_all_pending(self) -> int:
         """Immediately try every pending row, ignoring next_try_at."""
@@ -190,34 +232,37 @@ class RetryWorker(threading.Thread):
                 retained_bytes += payload_size
                 payloads[h] = file
 
-            delivery_rows = _fair_delivery_order(
-                r for h in sorted(payloads) for r in by_hash[h]
+            self._deliver_rows(
+                [r for h in sorted(payloads) for r in by_hash[h]],
+                {h: file.name for h, file in payloads.items()},
             )
-            for r in delivery_rows:
-                if self._should_stop():
-                    break
-                payload = payloads.get(r.hash)
-                if payload is None:
-                    continue
-                self._wait_for_edit_slot(r)
-                if self._should_stop():
-                    break
-
-                try:
-                    with open(payload.name, "rb") as fresh_file:
-                        ok = self.edit_callback(r, fresh_file)
-                except Exception:
-                    log.exception("edit callback raised for row %s", r.id)
-                    ok = False
-
-                if ok:
-                    self.queue.remove(r.id)
-                elif not self._should_stop():
-                    # Treat as transient: bump and reschedule
-                    self._reschedule_one(r)
         finally:
             for file in payloads.values():
                 close_and_unlink(file)
+
+    def _deliver_rows(self, rows: list[PendingRow], paths: dict[str, str]) -> None:
+        for r in _fair_delivery_order(rows):
+            if self._should_stop():
+                break
+            path = paths.get(r.hash)
+            if path is None:
+                continue
+            self._wait_for_edit_slot(r)
+            if self._should_stop():
+                break
+
+            try:
+                with open(path, "rb") as fresh_file:
+                    ok = self.edit_callback(r, fresh_file)
+            except Exception:
+                log.exception("edit callback raised for row %s", r.id)
+                ok = False
+
+            if ok:
+                self.queue.remove(r.id)
+            elif not self._should_stop():
+                # Treat as transient: bump and reschedule
+                self._reschedule_one(r)
 
     def _reschedule_all(self, rows: list[PendingRow]) -> None:
         for r in rows:

@@ -6,6 +6,7 @@ Default config path follows EFB's convention:
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -17,6 +18,7 @@ log = logging.getLogger(__name__)
 # 5 min, 1 h, 6 h, 1 d, 3 d, 7 d
 DEFAULT_SCHEDULE = [300, 3600, 21600, 86400, 259200, 604800]
 DEFAULT_WORKER_TEMP_BUDGET_BYTES = 500 * 1024 * 1024
+UPLOAD_PASSWORD_ENV = "QQIMG_WEBDAV_PASSWORD"
 
 
 @dataclass
@@ -78,6 +80,18 @@ class Config:
     refresh_api_port: int = 8765
     refresh_api_token: str = ""
 
+    # Upload every received QQ image to the backup server over WebDAV.
+    # Files go to {upload_webdav_url}/{upload_base_path}/{h[:2]}/{h[2:4]}/{h}
+    # and must then be served at server_base_url, which is checked with
+    # HEAD first (a WebDAV PUT would overwrite). Empty URL disables
+    # uploads. The password is never read from this file: it comes from
+    # upload_password_file (keep it mode 600) or the environment variable
+    # named by UPLOAD_PASSWORD_ENV.
+    upload_webdav_url: str = ""
+    upload_base_path: str = ""
+    upload_user: str = ""
+    upload_password_file: str = ""
+
     @classmethod
     def load(cls, path: Path) -> "Config":
         if not path.exists():
@@ -99,6 +113,8 @@ class Config:
             "master_module_id",
             "refresh_api_enabled", "refresh_api_host", "refresh_api_port",
             "refresh_api_token",
+            "upload_webdav_url", "upload_base_path", "upload_user",
+            "upload_password_file",
         ):
             if k in data:
                 kwargs[k] = data[k]
@@ -110,6 +126,22 @@ class Config:
 
     def enabled(self) -> bool:
         return bool(self.server_base_url)
+
+    def upload_enabled(self) -> bool:
+        return bool(self.upload_webdav_url)
+
+    def upload_password(self) -> str:
+        """The password file holds either the bare password or env-style
+        lines with UPLOAD_PASSWORD_ENV=<password>."""
+        if not self.upload_password_file:
+            return os.environ.get(UPLOAD_PASSWORD_ENV, "")
+        path = Path(self.upload_password_file).expanduser()
+        text = path.read_text(encoding="utf-8").strip()
+        for line in text.splitlines():
+            key, sep, value = line.strip().partition("=")
+            if sep and key.strip() == UPLOAD_PASSWORD_ENV:
+                return value.strip().strip("'\"")
+        return text
 
     def next_delay(self, attempts: int) -> Optional[int]:
         """Delay (seconds) before the (attempts+1)-th try, where attempts
