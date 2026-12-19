@@ -66,3 +66,14 @@ refresh_api_port: 8765
 # Empty = no token check. If set, pass it as ?token=..., X-Refresh-Token,
 # or Authorization: Bearer ...
 refresh_api_token: ""
+
+# Optional: upload every QQ image that arrives fine to the backup server
+# over WebDAV, at {upload_webdav_url}/{upload_base_path}/{h[:2]}/{h[2:4]}/{h}.
+# It must be served at server_base_url, which is checked with HEAD first.
+# Empty URL = no uploads.
+upload_webdav_url: ""
+upload_base_path: ""
+upload_user: ""
+# Mode-600 file with the bare password or a line QQIMG_WEBDAV_PASSWORD=...
+# Empty = read the QQIMG_WEBDAV_PASSWORD environment variable.
+upload_password_file: ""

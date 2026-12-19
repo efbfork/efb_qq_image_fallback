@@ -1,6 +1,10 @@
 """SQLite-backed persistent retry queue.
 
 Survives middleware restarts. One row per (chat_uid, msg_uid) pair.
+
+kind says how a recovered image is delivered: 'placeholder' rows point
+at an image message that is edited in place; 'text' rows point at a
+failure text, which gets the image as a reply.
 """
 from __future__ import annotations
 
@@ -31,6 +35,7 @@ CREATE TABLE IF NOT EXISTS pending (
     first_seen      REAL NOT NULL,
     attempts        INTEGER NOT NULL DEFAULT 0,
     next_try_at     REAL NOT NULL,
+    kind            TEXT NOT NULL DEFAULT 'placeholder',
     UNIQUE(chat_module_id, chat_uid, msg_uid)
 );
 CREATE INDEX IF NOT EXISTS idx_due ON pending(next_try_at);
@@ -54,6 +59,7 @@ class PendingRow:
     first_seen: float
     attempts: int
     next_try_at: float
+    kind: str = "placeholder"
 
 
 class Queue:
@@ -83,6 +89,10 @@ class Queue:
                 "author_kind",
                 "ALTER TABLE pending ADD COLUMN author_kind TEXT NOT NULL DEFAULT 'member'",
             ),
+            (
+                "kind",
+                "ALTER TABLE pending ADD COLUMN kind TEXT NOT NULL DEFAULT 'placeholder'",
+            ),
         )
         for name, sql in migrations:
             if name not in columns:
@@ -105,6 +115,7 @@ class Queue:
         author_kind: str,
         original_url: Optional[str],
         first_try_at: float,
+        kind: str = "placeholder",
     ) -> bool:
         """Insert a pending entry. Returns True if inserted, False if it
         was already present (same chat+msg). Idempotent by design.
@@ -117,12 +128,13 @@ class Queue:
                     INSERT INTO pending
                         (hash, msg_uid, chat_module_id, chat_uid,
                          message_text, author_uid, author_name, author_alias,
-                         author_kind, original_url, first_seen, attempts, next_try_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                         author_kind, original_url, first_seen, attempts, next_try_at,
+                         kind)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                     """,
                     (hash_, msg_uid, chat_module_id, chat_uid,
                      message_text, author_uid, author_name, author_alias,
-                     author_kind, original_url, now, first_try_at),
+                     author_kind, original_url, now, first_try_at, kind),
                 )
                 self._con.commit()
                 return True
@@ -136,7 +148,7 @@ class Queue:
                 """
                 SELECT id, hash, msg_uid, chat_module_id, chat_uid,
                        message_text, author_uid, author_name, author_alias,
-                       author_kind, original_url, first_seen, attempts, next_try_at
+                       author_kind, original_url, first_seen, attempts, next_try_at, kind
                 FROM pending
                 WHERE next_try_at <= ?
                 ORDER BY next_try_at ASC
@@ -152,7 +164,7 @@ class Queue:
                 """
                 SELECT id, hash, msg_uid, chat_module_id, chat_uid,
                        message_text, author_uid, author_name, author_alias,
-                       author_kind, original_url, first_seen, attempts, next_try_at
+                       author_kind, original_url, first_seen, attempts, next_try_at, kind
                 FROM pending
                 ORDER BY next_try_at ASC
                 """
@@ -168,7 +180,7 @@ class Queue:
                 f"""
                 SELECT id, hash, msg_uid, chat_module_id, chat_uid,
                        message_text, author_uid, author_name, author_alias,
-                       author_kind, original_url, first_seen, attempts, next_try_at
+                       author_kind, original_url, first_seen, attempts, next_try_at, kind
                 FROM pending
                 WHERE hash IN ({placeholders})
                 ORDER BY next_try_at ASC
@@ -176,6 +188,13 @@ class Queue:
                 tuple(hashes),
             ).fetchall()
         return [PendingRow(*r) for r in rows]
+
+    def has_hash(self, hash_: str) -> bool:
+        with self._lock:
+            row = self._con.execute(
+                "SELECT 1 FROM pending WHERE hash = ? LIMIT 1", (hash_,)
+            ).fetchone()
+        return row is not None
 
     def reschedule(self, row_id: int, attempts: int, next_try_at: float) -> None:
         with self._lock:

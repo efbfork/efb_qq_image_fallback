@@ -1,0 +1,282 @@
+import hashlib
+import os
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import ClassVar
+from unittest.mock import patch
+
+from test_middleware_lifecycle import middleware_module
+
+Config = middleware_module.Config
+Queue = middleware_module.Queue
+MsgType = middleware_module.MsgType
+QQImageFallbackMiddleware = middleware_module.QQImageFallbackMiddleware
+RetryWorker = middleware_module.RetryWorker
+Uploader = middleware_module.Uploader
+
+IMAGE = b"GIF89a fake image bytes"
+IMAGE_MD5 = hashlib.md5(IMAGE).hexdigest()
+REAL_HTTPX = hasattr(sys.modules["httpx"], "__version__")  # not the test stub
+
+
+class FakeChat:
+    def __init__(self, uid="group_1"):
+        self.uid = uid
+        self.module_id = "milkice.qq"
+
+    def get_member(self, uid):
+        return types.SimpleNamespace(uid=uid, name="Alice")
+
+
+class FakeSlave:
+    def __init__(self, chat):
+        self.chat = chat
+
+    def get_chat(self, uid):
+        return self.chat
+
+
+class FakeUploader:
+    def __init__(self):
+        self.submitted = []
+
+    def submit(self, hash_, path):
+        self.submitted.append((hash_, path))
+
+
+def message(type_, text="", filename=None, path=None, uid="group_1_100"):
+    msg = middleware_module.Message()
+    msg.type = type_
+    msg.text = text
+    msg.filename = filename
+    msg.path = path
+    msg.file = open(path, "rb") if path else None  # noqa: SIM115
+    msg.uid = uid
+    msg.chat = FakeChat()
+    msg.author = types.SimpleNamespace(uid="alice", name="Alice", alias=None)
+    return msg
+
+
+class MiddlewareFillTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.queue = Queue(self.dir / "queue.sqlite")
+        cfg = Config(
+            server_base_url="https://img.example.com/img",
+            sync_attempt_on_arrival=False,
+            edit_rate_limit=0,
+            edit_per_chat_rate_limit=0,
+        )
+        with (
+            patch.object(Config, "load", return_value=cfg),
+            patch.object(middleware_module, "Queue", return_value=self.queue),
+        ):
+            self.mw = QQImageFallbackMiddleware()
+        # Threads are not started; the test drives the worker directly.
+        self.mw._started = True
+        self.mw.worker = RetryWorker(cfg, self.queue, self.mw._deliver_edit)
+        self.mw.uploader = FakeUploader()
+        self.sent = []
+        self.chat = FakeChat()
+        coordinator = types.SimpleNamespace(
+            slaves={"milkice.qq": FakeSlave(self.chat)},
+            master="master",
+            send_message=self.sent.append,
+        )
+        patcher = patch.object(middleware_module, "coordinator", coordinator)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.queue.close()
+        self.tmp.cleanup()
+
+    def image_file(self):
+        path = self.dir / "slave-download"
+        path.write_bytes(IMAGE)
+        return str(path)
+
+    def test_failure_text_stays_and_is_queued_by_filename_md5(self):
+        # The URL holds another 32-hex run; the filename MD5 wins.
+        text = "[Image download failed locally]\nhttps://x/" + "f" * 32
+        msg = message(MsgType.Text, text, filename=f"{IMAGE_MD5.upper()}.image")
+
+        out = self.mw.process_message(msg)
+
+        self.assertIs(out, msg)
+        self.assertEqual(out.type, MsgType.Text)
+        self.assertEqual(out.text, text)
+        rows = self.queue.pending_by_hashes([IMAGE_MD5])
+        self.assertEqual([(r.msg_uid, r.kind) for r in rows], [("group_1_100", "text")])
+
+    def test_good_image_is_uploaded_and_fills_earlier_failure_with_reply(self):
+        self.mw.process_message(
+            message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image")
+        )
+        src = self.image_file()
+        good = message(MsgType.Animation, filename=f"{IMAGE_MD5}.image.gif",
+                       path=src, uid="group_2_7")
+
+        self.assertIs(self.mw.process_message(good), good)
+        good.file.close()
+        os.unlink(src)  # the master closes and drops the original
+        self.mw.worker._fill_from_local_files()
+
+        self.assertEqual(self.mw.uploader.submitted, [(IMAGE_MD5, src)])
+        self.assertEqual(len(self.sent), 1)
+        reply = self.sent[0]
+        self.assertEqual(reply.target.uid, "group_1_100")
+        self.assertIs(reply.target.chat, self.chat)
+        self.assertFalse(getattr(reply, "edit", False))
+        self.assertEqual(reply.text, "")
+        self.assertEqual(reply.uid, "group_1_100.fill")
+        self.assertEqual(self.queue.count(), 0)
+
+    def test_placeholder_rows_are_edited_in_place(self):
+        self.queue.enqueue(
+            hash_=IMAGE_MD5, msg_uid="group_1_5", chat_module_id="milkice.qq",
+            chat_uid="group_1", message_text="", author_uid="alice",
+            author_name="Alice", author_alias=None, author_kind="member",
+            original_url=None, first_try_at=0,
+        )
+        row = self.queue.all_pending()[0]
+
+        with open(self.image_file(), "rb") as f:
+            self.assertTrue(self.mw._deliver_edit(row, f))
+
+        edit = self.sent[0]
+        self.assertEqual(edit.uid, "group_1_5")
+        self.assertTrue(edit.edit and edit.edit_media)
+        self.assertIsNone(getattr(edit, "target", None))
+
+    def test_images_without_qq_md5_are_ignored(self):
+        msg = message(MsgType.Image, filename="photo.jpg", path=self.image_file())
+
+        self.mw.process_message(msg)
+        msg.file.close()
+
+        self.assertEqual(self.mw.uploader.submitted, [])
+
+
+class FakeWebDAV(BaseHTTPRequestHandler):
+    files: ClassVar[dict] = {}
+    collections: ClassVar[set] = set()
+    auth = "Basic " + __import__("base64").b64encode(b"u:p").decode()
+
+    def _authorized(self):
+        if self.headers.get("Authorization") != self.auth:
+            self._reply(401)
+            return False
+        return True
+
+    def _reply(self, status):
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_HEAD(self):
+        # Public read endpoint: no credentials sent, none needed.
+        if "Authorization" in self.headers or not self.path.startswith("/img/"):
+            self._reply(400)
+            return
+        key = "/dav/qqimg/" + self.path.removeprefix("/img/")
+        self._reply(200 if key in self.files else 404)
+
+    def do_PUT(self):
+        if not self._authorized():
+            return
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path.rsplit("/", 1)[0] + "/" not in self.collections:
+            self._reply(409)
+            return
+        self.files[self.path] = body
+        self._reply(201)
+
+    def do_MKCOL(self):
+        if self._authorized():
+            self.collections.add(self.path)
+            self._reply(201)
+
+    def log_message(self, *args):
+        pass
+
+
+@unittest.skipUnless(REAL_HTTPX, "httpx not installed")
+class UploaderTests(unittest.TestCase):
+    def setUp(self):
+        FakeWebDAV.files = {}
+        FakeWebDAV.collections = set()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeWebDAV)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        cfg = Config(
+            server_base_url=f"http://127.0.0.1:{self.server.server_port}/img",
+            upload_webdav_url=f"http://127.0.0.1:{self.server.server_port}/dav",
+            upload_base_path="/qqimg/",
+            upload_user="u",
+            worker_timeout_seconds=5,
+        )
+        self.uploader = Uploader(cfg, "p", should_stop=lambda: False)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def run_uploads(self, *items):
+        for hash_, data in items:
+            src = Path(self.tmp.name) / hash_
+            src.write_bytes(data)
+            self.uploader.submit(hash_, str(src))
+            src.unlink()  # bytes must already be copied
+        self.uploader.start()
+        counts = self.uploader.counts
+        deadline = time.time() + 5
+        while (counts["stored"] + counts["skipped"] + counts["failed"] < len(items)
+               and time.time() < deadline):
+            time.sleep(0.01)
+        self.uploader.stop()
+        self.uploader.join(timeout=5)
+
+    def test_missing_image_is_put_with_parent_collections(self):
+        self.run_uploads((IMAGE_MD5, IMAGE))
+
+        key = f"/dav/qqimg/{IMAGE_MD5[:2]}/{IMAGE_MD5[2:4]}/{IMAGE_MD5}"
+        self.assertEqual(FakeWebDAV.files, {key: IMAGE})
+        self.assertEqual(self.uploader.counts,
+                         {"received": 1, "stored": 1, "skipped": 0, "failed": 0})
+
+    def test_present_image_is_skipped_and_wrong_content_is_not_stored(self):
+        key = f"/dav/qqimg/{IMAGE_MD5[:2]}/{IMAGE_MD5[2:4]}/{IMAGE_MD5}"
+        FakeWebDAV.files[key] = b"already there"
+
+        self.run_uploads((IMAGE_MD5, IMAGE), ("0" * 32, b"not this md5"))
+
+        self.assertEqual(FakeWebDAV.files, {key: b"already there"})
+        self.assertEqual(self.uploader.counts,
+                         {"received": 2, "stored": 0, "skipped": 1, "failed": 1})
+
+
+class UploadPasswordTests(unittest.TestCase):
+    def test_password_file_may_be_env_style(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "upload.env"
+            path.write_text(
+                "QQIMG_WEBDAV_URL=http://nas/dav\nQQIMG_WEBDAV_USER=u\n"
+                "QQIMG_WEBDAV_PASSWORD='s3=cret'\n",
+                encoding="utf-8",
+            )
+            env_style = Config(upload_password_file=str(path)).upload_password()
+            path.write_text("bare-secret\n", encoding="utf-8")
+            bare = Config(upload_password_file=str(path)).upload_password()
+
+        self.assertEqual((env_style, bare), ("s3=cret", "bare-secret"))
+
+
+if __name__ == "__main__":
+    unittest.main()
