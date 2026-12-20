@@ -21,6 +21,10 @@ _URL_IN_TEXT = re.compile(r"https?://\S+")
 _NT_HOST_SUFFIXES = (".qpic.cn", ".qq.com.cn")
 
 
+def redact(text: object) -> str:
+    return _RKEY_PARAM.sub("rkey=<redacted>", str(text))
+
+
 def rkey_of_1407_url(url: str) -> Optional[str]:
     """The raw rkey of a group NT image URL (appid=1407), or None."""
     query = parse_qs(urlsplit(url).query)
@@ -110,19 +114,19 @@ def fetch_sync(
         with httpx.Client(timeout=timeout, follow_redirects=True) as client:
             with client.stream("GET", url, headers=headers or {}) as resp:
                 if resp.status_code == 404:
-                    log.debug("fallback 404 for %s", url)
+                    log.debug("fallback 404 for %s", redact(url))
                     return None
                 if resp.status_code != 200:
-                    log.info("fallback HTTP %d for %s", resp.status_code, url)
+                    log.info("fallback HTTP %d for %s", resp.status_code, redact(url))
                     return None
                 return _store_stream(resp, max_bytes, raise_on_max_bytes)
     except ResponseTooLarge:
         raise
     except httpx.HTTPError as e:
-        log.info("fallback fetch error for %s: %s", url, e)
+        log.info("fallback fetch error for %s: %s", redact(url), redact(e))
         return None
     except Exception as e:
-        log.warning("fallback unexpected error for %s: %s", url, e)
+        log.warning("fallback unexpected error for %s: %s", redact(url), redact(e))
         return None
 
 
@@ -157,12 +161,12 @@ async def fetch_async(
                 if resp.status_code == 404:
                     return None
                 if resp.status_code != 200:
-                    log.info("fallback HTTP %d for %s", resp.status_code, url)
+                    log.info("fallback HTTP %d for %s", resp.status_code, redact(url))
                     return None
                 return await _store_stream_async(resp, max_bytes)
     except httpx.HTTPError as e:
-        log.info("fallback fetch error for %s: %s", url, e)
+        log.info("fallback fetch error for %s: %s", redact(url), redact(e))
         return None
     except Exception as e:
-        log.warning("fallback unexpected error for %s: %s", url, e)
+        log.warning("fallback unexpected error for %s: %s", redact(url), redact(e))
         return None

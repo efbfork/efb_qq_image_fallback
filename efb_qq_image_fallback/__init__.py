@@ -27,7 +27,7 @@ from ehforwarderbot.utils import get_config_path, get_data_path
 
 from .config import Config
 from .db import PendingRow, Queue
-from .fetch import build_url, close_and_unlink, fetch_sync, rkey_of_1407_url
+from .fetch import build_url, close_and_unlink, fetch_sync, redact, rkey_of_1407_url
 from .hash_extract import extract_hash_from_filename, extract_hash_from_text
 from .upload import Uploader, copy_to_temp, unlink_quietly
 from .worker import RetryWorker
@@ -121,7 +121,7 @@ class QQImageFallbackMiddleware(Middleware):
             getattr(message, "filename", None)
         ) or extract_hash_from_text(message.text)
         if not hash_:
-            log.debug("failure text seen but no hash extractable: %r", message.text)
+            log.debug("failure text seen but no hash extractable: %r", redact(message.text))
             return message
 
         return self._handle_failure(message, hash_)
