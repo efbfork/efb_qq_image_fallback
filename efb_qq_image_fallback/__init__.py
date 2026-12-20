@@ -15,6 +15,7 @@ import json
 import logging
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
@@ -26,8 +27,17 @@ from ehforwarderbot.types import InstanceID, ModuleID
 from ehforwarderbot.utils import get_config_path, get_data_path
 
 from .config import Config
-from .db import PendingRow, Queue
-from .fetch import build_url, close_and_unlink, fetch_sync, redact, rkey_of_1407_url
+from .db import PendingRow, Queue, Sighting
+from .fetch import (
+    build_url,
+    close_and_unlink,
+    fetch_sync,
+    fileid_upload_time,
+    is_nt_ids,
+    nt_ids_of_url,
+    redact,
+    rkey_of_1407_url,
+)
 from .hash_extract import extract_hash_from_filename, extract_hash_from_text
 from .upload import Uploader, copy_to_temp, unlink_quietly
 from .worker import RetryWorker
@@ -124,6 +134,7 @@ class QQImageFallbackMiddleware(Middleware):
             log.debug("failure text seen but no hash extractable: %r", redact(message.text))
             return message
 
+        self._record_sighting(message, hash_, _extract_url_from_text(message.text))
         return self._handle_failure(message, hash_)
 
     def process_status(self, status: Status) -> Optional[Status]:
@@ -252,7 +263,10 @@ class QQImageFallbackMiddleware(Middleware):
                 self._handle_refresh()
 
             def do_POST(self) -> None:
-                self._handle_refresh()
+                if urlparse(self.path).path == "/identifiers":
+                    self._handle_identifiers()
+                else:
+                    self._handle_refresh()
 
             def log_message(self, fmt: str, *args) -> None:
                 log.debug("refresh api: " + fmt, *args)
@@ -275,6 +289,37 @@ class QQImageFallbackMiddleware(Middleware):
                 status = "accepted" if accepted else "already_running"
                 scope = "ids" if hashes is not None else "all"
                 self._write_json(202, {"ok": True, "status": status, "scope": scope})
+
+            def _handle_identifiers(self) -> None:
+                parsed = urlparse(self.path)
+                if not middleware._refresh_api_authorized(parsed.query, self.headers):
+                    self._write_json(403, {"ok": False, "error": "forbidden"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    length = 0
+                if length <= 0 or length > _MAX_IMPORT_BYTES:
+                    self._write_json(400, {"ok": False, "error": "invalid_content_length"})
+                    return
+                try:
+                    payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._write_json(400, {"ok": False, "error": "invalid_json"})
+                    return
+                sightings, error = _parse_sightings(payload)
+                if error is not None or sightings is None:
+                    self._write_json(400, {"ok": False, "error": error})
+                    return
+                try:
+                    inserted = middleware.import_sightings(sightings)
+                except Exception:
+                    log.exception("identifier import failed")
+                    self._write_json(500, {"ok": False, "error": "import_failed"})
+                    return
+                self._write_json(
+                    200, {"ok": True, "received": len(sightings), "inserted": inserted}
+                )
 
             def _refresh_hashes_from_body(
                 self,
@@ -419,6 +464,8 @@ class QQImageFallbackMiddleware(Middleware):
             worker.note_rkey(rkey)
 
         hash_ = extract_hash_from_filename(getattr(message, "filename", None))
+        if hash_:
+            self._record_sighting(message, hash_, source_url)
         file = getattr(message, "file", None)
         if not hash_ or file is None:
             return
@@ -435,6 +482,31 @@ class QQImageFallbackMiddleware(Middleware):
 
         if self.uploader is not None:
             self.uploader.submit(hash_, src_path)
+
+    def _record_sighting(
+        self, message: Message, hash_: str, url: Optional[str]
+    ) -> None:
+        """Keep the identifiers of a QQ image sighting (never the rkey).
+        Errors are logged; the message goes on regardless."""
+        try:
+            appid, fileid = (nt_ids_of_url(url) if url else None) or ("", "")
+            self.queue.add_sightings([Sighting(
+                md5=hash_,
+                appid=appid,
+                fileid=fileid,
+                fileid_time=fileid_upload_time(fileid) if fileid else None,
+                chat_module_id=str(getattr(message.chat, "module_id", "") or ""),
+                chat_uid=str(message.chat.uid),
+                msg_uid=str(message.uid),
+                seen_at=time.time(),
+            )])
+        except Exception:
+            log.exception("recording image identifiers failed; passing message on")
+
+    def import_sightings(self, sightings: list[Sighting]) -> int:
+        """Store sightings from outside (local API) with the same insert
+        as live ones. Returns how many were new."""
+        return self.queue.add_sightings(sightings)
 
     # --- failure path ---------------------------------------------------
 
@@ -595,6 +667,57 @@ def _extract_url_from_text(text: str) -> Optional[str]:
 
 def _is_hash_id(value: str) -> bool:
     return len(value) == 32 and all(c in "0123456789abcdef" for c in value)
+
+
+_MAX_IMPORT_ROWS = 10000
+_MAX_IMPORT_BYTES = 8 * 1024 * 1024
+
+
+def _parse_sightings(payload) -> tuple[Optional[list[Sighting]], Optional[str]]:
+    """Validate an import body: {"rows": [...]} or a bare list. A row needs
+    md5; appid, fileid (no rkey), fileid_time (unix seconds, derived from
+    fileid when absent), chat_module_id, chat_uid, msg_uid and seen_at
+    (unix seconds) are optional."""
+    rows = payload.get("rows") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list):
+        return None, "rows_must_be_array"
+    if len(rows) > _MAX_IMPORT_ROWS:
+        return None, "too_many_rows"
+    sightings: list[Sighting] = []
+    for n, row in enumerate(rows):
+        error = f"invalid_row_{n}"
+        if not isinstance(row, dict):
+            return None, error
+        md5 = row.get("md5")
+        if not isinstance(md5, str) or not _is_hash_id(md5.lower()):
+            return None, error
+        strings = {}
+        for key in ("appid", "fileid", "chat_module_id", "chat_uid", "msg_uid"):
+            value = row.get(key, "")
+            if value is None:
+                value = ""
+            if not isinstance(value, str):
+                return None, error
+            strings[key] = value
+        if (strings["appid"] or strings["fileid"]) and not is_nt_ids(
+            strings["appid"], strings["fileid"]
+        ):
+            return None, error
+        fileid_time = row.get("fileid_time")
+        if fileid_time is None and strings["fileid"]:
+            fileid_time = fileid_upload_time(strings["fileid"])
+        seen_at = row.get("seen_at", 0.0)
+        if (
+            isinstance(fileid_time, bool)
+            or not (fileid_time is None or isinstance(fileid_time, int))
+            or isinstance(seen_at, bool)
+            or not isinstance(seen_at, (int, float))
+        ):
+            return None, error
+        sightings.append(Sighting(
+            md5=md5.lower(), fileid_time=fileid_time, seen_at=float(seen_at), **strings
+        ))
+    return sightings, None
 
 
 def _attach_image(message: Message, file, filename_stem: str = "qqfallback") -> None:

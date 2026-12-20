@@ -5,6 +5,7 @@ optional arrival-time fetch from the middleware's process_message.
 """
 from __future__ import annotations
 
+import base64
 import logging
 import os
 import re
@@ -19,6 +20,8 @@ log = logging.getLogger(__name__)
 _RKEY_PARAM = re.compile(r"(?<=[?&])rkey=([^&\s]*)")
 _URL_IN_TEXT = re.compile(r"https?://\S+")
 _NT_HOST_SUFFIXES = (".qpic.cn", ".qq.com.cn")
+_APPID = re.compile(r"[0-9]+")
+_FILEID = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def redact(text: object) -> str:
@@ -32,6 +35,60 @@ def rkey_of_1407_url(url: str) -> Optional[str]:
         return None
     match = _RKEY_PARAM.search(url)
     return match.group(1) if match and match.group(1) else None
+
+
+def fileid_upload_time(fileid: str) -> Optional[int]:
+    """The upload time (unix seconds) inside an NT fileid, or None. The
+    fileid is urlsafe base64 of a protobuf; field 5 is the time in us."""
+    try:
+        data = base64.urlsafe_b64decode(fileid + "=" * (-len(fileid) % 4))
+        i = 0
+
+        def varint() -> int:
+            nonlocal i
+            result = shift = 0
+            while True:
+                byte = data[i]
+                i += 1
+                result |= (byte & 0x7F) << shift
+                shift += 7
+                if byte < 0x80:
+                    return result
+
+        while i < len(data):
+            key = varint()
+            field, wire = key >> 3, key & 7
+            if wire == 0:
+                value = varint()
+                if field == 5:
+                    return value // 1_000_000 or None
+            elif wire == 2:
+                length = varint()
+                i += length
+            elif wire == 5:
+                i += 4
+            elif wire == 1:
+                i += 8
+            else:
+                return None
+    except (ValueError, IndexError):
+        pass
+    return None
+
+
+def is_nt_ids(appid: str, fileid: str) -> bool:
+    """Whether appid and fileid have the shape of QQ NT image identifiers
+    (so neither can carry an rkey or anything else)."""
+    return bool(_APPID.fullmatch(appid) and _FILEID.fullmatch(fileid))
+
+
+def nt_ids_of_url(url: str) -> Optional[tuple[str, str]]:
+    """(appid, fileid) of a QQ NT image URL, without its rkey, or None."""
+    query = parse_qs(urlsplit(url).query)
+    appid, fileid = query.get("appid"), query.get("fileid")
+    if not appid or not fileid or not is_nt_ids(appid[0], fileid[0]):
+        return None
+    return appid[0], fileid[0]
 
 
 def nt_url_with_rkey(text: str, rkey: str) -> Optional[str]:
