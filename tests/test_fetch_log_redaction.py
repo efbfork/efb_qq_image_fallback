@@ -22,6 +22,7 @@ class FetchLogRedactionTest(unittest.TestCase):
         text = "\n".join(status_logs.output + error_logs.output)
         self.assertIn("rkey=<redacted>", text)
         self.assertNotIn("SECRETKEY", text)
+        self.assertNotIn("SECRETKEY", fetch.redact(f"image failed: {URL}"))
 
 
 if __name__ == "__main__":
