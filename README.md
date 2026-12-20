@@ -114,8 +114,9 @@ curl -X POST "http://127.0.0.1:8765/refresh" \
 
 The endpoint returns immediately with `accepted` or `already_running`.
 The refresh itself runs in the background. `GET /refresh` and
-`POST /refresh` with an empty body try every row currently in the
-SQLite pending queue. `POST /refresh` with a JSON `ids` array only tries
+`POST /refresh` with an empty body try the next 100 rows of the
+SQLite pending queue (the same batch size as a scheduled tick; call it
+again for more). `POST /refresh` with a JSON `ids` array only tries
 pending rows whose hash matches one of the uploaded IDs. In both cases,
 rows are grouped by hash so each hash is fetched at most once in that
 refresh pass. Scheduled retries still remain as the fallback path.
@@ -156,6 +157,32 @@ missing; `seen_at` defaults to now. A fileid that is not plain base64url
 names the row. At most 10000 rows per request; the answer is
 `{"ok": true, "received": n, "inserted": m}`, and sending the same rows
 again inserts none. The token rules of `/refresh` apply.
+
+### Past fills
+
+Failures from before the middleware ran can be filled in too. Rows
+enter through the running middleware (never by opening `queue.sqlite`
+from a second process) and become ordinary pending rows, delivered with
+the same retry schedule and throttle:
+
+```bash
+curl -X POST "http://127.0.0.1:8765/past-fills" \
+  -H "Content-Type: application/json" \
+  -d '{"rows":[{"md5":"0123456789abcdef0123456789abcdef","chat_module_id":"milkice.qq","chat_uid":"group_1","msg_uid":"group_1_100","kind":"placeholder","author_uid":"12345"}]}'
+```
+
+`md5`, `chat_module_id`, `chat_uid`, `msg_uid` and `kind` are required;
+`author_uid` is optional. `kind` is `placeholder` (an image message that
+is edited in place) or `text` (a failure text that gets the image as a
+reply). A message that already has a pending row is skipped, so sending
+the same rows again inserts none. At most 10000 rows per request; the
+answer is `{"ok": true, "received": n, "inserted": m}`.
+
+Any delivery, for imported and live rows alike, waits until its QQ chat
+has had no QQ message for `fill_quiet_seconds` (default 180; 0 turns the
+wait off). A row whose chat is busy is pushed back without counting as
+a failed attempt. The activity is tracked in memory, so after a restart
+every chat counts as quiet.
 
 ## Runtime data
 

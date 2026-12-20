@@ -38,6 +38,9 @@ UploadCallback = Callable[[str, str], None]
 """Takes (hash, path) of an image recovered from QQ; must copy the bytes
 before returning."""
 
+# Rows one scheduled tick or manual refresh takes at a time.
+_BATCH_SIZE = 100
+
 # Copies of later good arrivals waiting to fill pending rows.
 _LOCAL_FILES_QUEUE_SIZE = 100
 
@@ -68,6 +71,8 @@ class RetryWorker(threading.Thread):
         self._rkey_lock = threading.Lock()
         self._fresh_rkey: Optional[tuple[str, float]] = None
         self._refresh_lock = threading.Lock()
+        # chat key -> time.monotonic() of its latest QQ message.
+        self._chat_activity: dict[str, float] = {}
         self._edit_times_global: deque[float] = deque()
         self._edit_times_by_chat: dict[str, deque[float]] = defaultdict(deque)
         self._local_files: stdqueue.Queue[tuple[str, str]] = stdqueue.Queue(
@@ -86,6 +91,10 @@ class RetryWorker(threading.Thread):
             return True
         except stdqueue.Full:
             return False
+
+    def note_chat_activity(self, module_id: str, chat_uid: str) -> None:
+        """A QQ message just passed in this chat: deliveries into it wait."""
+        self._chat_activity[f"{module_id}:{chat_uid}"] = time.monotonic()
 
     def note_rkey(self, rkey: str) -> None:
         """Remember the rkey of a group image that just downloaded fine.
@@ -143,7 +152,7 @@ class RetryWorker(threading.Thread):
             return
         try:
             self._fill_from_local_files()
-            rows = self.queue.due(limit=100)
+            rows = self.queue.due(limit=_BATCH_SIZE)
             if not rows:
                 return
             log.debug("worker: %d due entries", len(rows))
@@ -169,12 +178,13 @@ class RetryWorker(threading.Thread):
                 unlink_quietly(path)
 
     def refresh_all_pending(self) -> int:
-        """Immediately try every pending row, ignoring next_try_at."""
+        """Immediately try the next batch of pending rows, ignoring
+        next_try_at."""
         if not self._refresh_lock.acquire(blocking=False):
             log.info("manual refresh skipped because another refresh is running")
             return 0
         try:
-            rows = self.queue.all_pending()
+            rows = self.queue.all_pending(limit=_BATCH_SIZE)
             if not rows:
                 return 0
             log.info("manual refresh: %d pending entries", len(rows))
@@ -204,6 +214,7 @@ class RetryWorker(threading.Thread):
     def _process_rows(
         self, rows: list[PendingRow], reschedule_misses: bool
     ) -> None:
+        rows = [r for r in rows if not self._defer_if_busy(r)]
         if not rows:
             return
 
@@ -331,6 +342,9 @@ class RetryWorker(threading.Thread):
             self._wait_for_edit_slot(r)
             if self._should_stop():
                 break
+            # The chat may have woken up while the row waited for its slot.
+            if self._defer_if_busy(r):
+                continue
 
             try:
                 with open(path, "rb") as fresh_file:
@@ -353,6 +367,19 @@ class RetryWorker(threading.Thread):
         next_at = time.time() + max(1, int(self.cfg.poll_interval_seconds))
         for r in rows:
             self.queue.defer(r.id, next_at)
+
+    def _defer_if_busy(self, row: PendingRow) -> bool:
+        """Push the row back until its chat has been quiet long enough.
+        Returns True if it was deferred."""
+        quiet = float(self.cfg.fill_quiet_seconds)
+        last = self._chat_activity.get(_chat_key(row))
+        if quiet <= 0 or last is None:
+            return False
+        wait = quiet - (time.monotonic() - last)
+        if wait <= 0:
+            return False
+        self.queue.defer(row.id, time.time() + wait)
+        return True
 
     def _reschedule_one(self, r: PendingRow) -> None:
         new_attempts = r.attempts + 1

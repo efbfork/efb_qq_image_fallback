@@ -73,6 +73,7 @@ class MiddlewareFillTests(unittest.TestCase):
             sync_attempt_on_arrival=False,
             edit_rate_limit=0,
             edit_per_chat_rate_limit=0,
+            fill_quiet_seconds=0,
         )
         with (
             patch.object(Config, "load", return_value=cfg),

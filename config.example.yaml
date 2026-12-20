@@ -38,6 +38,10 @@ edit_rate_window_seconds: 60.0
 edit_per_chat_rate_limit: 2
 edit_per_chat_rate_window_seconds: 60.0
 
+# A recovered image is delivered into a QQ chat only after it has had no
+# QQ message for this many seconds. 0 = no wait.
+fill_quiet_seconds: 180
+
 # Maximum fetched payload bytes retained by one worker batch.
 worker_temp_budget_bytes: 524288000   # 500 MiB
 
@@ -58,7 +62,7 @@ master_module_id: ""
 
 # Optional local HTTP endpoint for your uploader. After uploading new
 # images, call GET or POST /refresh to make the middleware immediately
-# try every pending DB row instead of waiting for the next scheduled retry.
+# try the next 100 pending DB rows instead of waiting for the next scheduled retry.
 refresh_api_enabled: false
 refresh_api_host: "127.0.0.1"
 refresh_api_port: 8765
