@@ -140,6 +140,43 @@ class MiddlewareFillTests(unittest.TestCase):
         self.assertEqual(reply.uid, "group_1_100.fill")
         self.assertEqual(self.queue.count(), 0)
 
+    def test_good_copy_in_busy_chat_fills_once_the_chat_is_quiet(self):
+        self.mw.cfg.fill_quiet_seconds = 180
+        self.mw.process_message(
+            message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image")
+        )
+        # The image is sent again, fine, in the same chat.
+        good = message(MsgType.Image, filename=f"{IMAGE_MD5}.image.png",
+                       path=self.image_file(), uid="group_1_101")
+        self.mw.process_message(good)
+        good.file.close()
+
+        self.mw.worker._fill_from_local_files()
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.queue.count(), 1)
+
+        self.mw.worker._chat_activity["milkice.qq:group_1"] -= 180
+        self.mw.worker._fill_from_local_files()
+        self.assertEqual([m.target.uid for m in self.sent], ["group_1_100"])
+        self.assertEqual(self.queue.count(), 0)
+        self.assertTrue(self.mw.worker._local_files.empty())
+
+    def test_good_copy_is_dropped_when_the_chat_stays_busy(self):
+        self.mw.cfg.fill_quiet_seconds = 180
+        self.mw.process_message(
+            message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image")
+        )
+        copy = self.dir / "copy"
+        copy.write_bytes(IMAGE)
+        self.mw.worker.offer_file(IMAGE_MD5, str(copy))
+
+        with patch.dict(RetryWorker.run.__globals__, {"_LOCAL_FILE_MAX_HOLD": 0}):
+            self.mw.worker._fill_from_local_files()
+
+        self.assertFalse(copy.exists())
+        self.assertTrue(self.mw.worker._local_files.empty())
+        self.assertEqual(self.queue.count(), 1)
+
     def test_placeholder_rows_are_edited_in_place(self):
         self.queue.enqueue(
             hash_=IMAGE_MD5, msg_uid="group_1_5", chat_module_id="milkice.qq",

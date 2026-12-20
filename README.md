@@ -36,6 +36,10 @@ collections with MKCOL when the server answers 409. Images whose content
 MD5 does not match the name are not uploaded. Counts of received,
 stored, skipped and failed uploads are logged every 15 minutes.
 
+EFB prints only errors unless started with `-v`; this middleware also
+prints its own INFO and WARNING lines to stderr (the service journal):
+each delivered fill and the upload counts above.
+
 ## Dependencies
 
 - A working EFB installation with the QQ slave (`milkice.qq` + the
@@ -181,8 +185,9 @@ answer is `{"ok": true, "received": n, "inserted": m}`.
 Any delivery, for imported and live rows alike, waits until its QQ chat
 has had no QQ message for `fill_quiet_seconds` (default 180; 0 turns the
 wait off). A row whose chat is busy is pushed back without counting as
-a failed attempt. The activity is tracked in memory, so after a restart
-every chat counts as quiet.
+a failed attempt. The copy of a later good arrival is kept until such
+a chat is quiet, for at most an hour. The activity is tracked in memory,
+so after a restart every chat counts as quiet.
 
 ## Runtime data
 
