@@ -58,6 +58,11 @@ class Config:
     edit_per_chat_rate_limit: int = 2
     edit_per_chat_rate_window_seconds: float = 60.0
 
+    # A recovered image is only delivered into a QQ chat that has had no
+    # QQ message for this many seconds, so fills stay out of live
+    # conversations. 0 disables the wait.
+    fill_quiet_seconds: float = 180.0
+
     # Maximum fetched payload bytes retained by one worker batch.
     worker_temp_budget_bytes: int = DEFAULT_WORKER_TEMP_BUDGET_BYTES
 
@@ -109,7 +114,7 @@ class Config:
             "sync_attempt_on_arrival", "sync_timeout_seconds", "worker_timeout_seconds",
             "max_bytes", "edit_rate_limit", "edit_rate_window_seconds",
             "edit_per_chat_rate_limit", "edit_per_chat_rate_window_seconds",
-            "worker_temp_budget_bytes", "request_headers", "slave_module_ids",
+            "fill_quiet_seconds", "worker_temp_budget_bytes", "request_headers", "slave_module_ids",
             "master_module_id",
             "refresh_api_enabled", "refresh_api_host", "refresh_api_port",
             "refresh_api_token",

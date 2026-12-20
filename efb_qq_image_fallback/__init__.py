@@ -27,7 +27,7 @@ from ehforwarderbot.types import InstanceID, ModuleID
 from ehforwarderbot.utils import get_config_path, get_data_path
 
 from .config import Config
-from .db import PendingRow, Queue, Sighting
+from .db import PastFill, PendingRow, Queue, Sighting
 from .fetch import (
     build_url,
     close_and_unlink,
@@ -52,6 +52,13 @@ log = logging.getLogger(__name__)
 _FAIL_MARKERS = (
     "[Image download failed",    # catches the patched form
 )
+
+
+# Set in vendor_specific of the messages this middleware sends itself, so
+# they do not count as QQ activity.
+_FILL_MARK = "qqimg_fill"
+
+_PAST_FILL_KINDS = ("placeholder", "text")
 
 
 class QQImageFallbackMiddleware(Middleware):
@@ -113,6 +120,13 @@ class QQImageFallbackMiddleware(Middleware):
             chan = getattr(message.chat, "module_id", None)
             if chan and chan not in self.cfg.slave_module_ids:
                 return message
+
+        own = (getattr(message, "vendor_specific", None) or {}).get(_FILL_MARK)
+        if self.worker is not None and not own:
+            self.worker.note_chat_activity(
+                str(getattr(message.chat, "module_id", "") or ""),
+                str(message.chat.uid),
+            )
 
         if message.type in (MsgType.Image, MsgType.Animation):
             try:
@@ -263,8 +277,15 @@ class QQImageFallbackMiddleware(Middleware):
                 self._handle_refresh()
 
             def do_POST(self) -> None:
-                if urlparse(self.path).path == "/identifiers":
-                    self._handle_identifiers()
+                path = urlparse(self.path).path
+                if path == "/identifiers":
+                    self._handle_import(
+                        _parse_sightings, middleware.import_sightings
+                    )
+                elif path == "/past-fills":
+                    self._handle_import(
+                        _parse_past_fills, middleware.import_past_fills
+                    )
                 else:
                     self._handle_refresh()
 
@@ -290,7 +311,7 @@ class QQImageFallbackMiddleware(Middleware):
                 scope = "ids" if hashes is not None else "all"
                 self._write_json(202, {"ok": True, "status": status, "scope": scope})
 
-            def _handle_identifiers(self) -> None:
+            def _handle_import(self, parse, store) -> None:
                 parsed = urlparse(self.path)
                 if not middleware._refresh_api_authorized(parsed.query, self.headers):
                     self._write_json(403, {"ok": False, "error": "forbidden"})
@@ -307,18 +328,18 @@ class QQImageFallbackMiddleware(Middleware):
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     self._write_json(400, {"ok": False, "error": "invalid_json"})
                     return
-                sightings, error = _parse_sightings(payload)
-                if error is not None or sightings is None:
+                items, error = parse(payload)
+                if error is not None or items is None:
                     self._write_json(400, {"ok": False, "error": error})
                     return
                 try:
-                    inserted = middleware.import_sightings(sightings)
+                    inserted = store(items)
                 except Exception:
-                    log.exception("identifier import failed")
+                    log.exception("import failed")
                     self._write_json(500, {"ok": False, "error": "import_failed"})
                     return
                 self._write_json(
-                    200, {"ok": True, "received": len(sightings), "inserted": inserted}
+                    200, {"ok": True, "received": len(items), "inserted": inserted}
                 )
 
             def _refresh_hashes_from_body(
@@ -508,6 +529,14 @@ class QQImageFallbackMiddleware(Middleware):
         as live ones. Returns how many were new."""
         return self.queue.add_sightings(sightings)
 
+    def import_past_fills(self, fills: list[PastFill]) -> int:
+        """Queue past fills (from the local API) like any pending row; the
+        worker delivers them under the usual throttle and quiet wait.
+        Returns how many were new."""
+        if not self._started:
+            self._lazy_start()
+        return self.queue.add_past_fills(fills)
+
     # --- failure path ---------------------------------------------------
 
     def _handle_failure(self, message: Message, hash_: str) -> Message:
@@ -607,6 +636,7 @@ class QQImageFallbackMiddleware(Middleware):
             edit.text = ""
             _attach_image(edit, fresh_file, filename_stem=row.hash)
             edit.deliver_to = coordinator.master
+            edit.vendor_specific = {_FILL_MARK: True}
             if row.kind == "text":
                 target = Message()
                 target.chat = chat
@@ -718,6 +748,41 @@ def _parse_sightings(payload) -> tuple[Optional[list[Sighting]], Optional[str]]:
             md5=md5.lower(), fileid_time=fileid_time, seen_at=float(seen_at), **strings
         ))
     return sightings, None
+
+
+def _parse_past_fills(payload) -> tuple[Optional[list[PastFill]], Optional[str]]:
+    """Validate an import body: {"rows": [...]} or a bare list. A row needs
+    md5, chat_module_id, chat_uid, msg_uid and kind (placeholder|text);
+    author_uid is optional."""
+    rows = payload.get("rows") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list):
+        return None, "rows_must_be_array"
+    if len(rows) > _MAX_IMPORT_ROWS:
+        return None, "too_many_rows"
+    fills: list[PastFill] = []
+    for n, row in enumerate(rows):
+        error = f"invalid_row_{n}"
+        if not isinstance(row, dict):
+            return None, error
+        md5 = row.get("md5")
+        if not isinstance(md5, str) or not _is_hash_id(md5.lower()):
+            return None, error
+        strings = {}
+        for key in ("chat_module_id", "chat_uid", "msg_uid"):
+            value = row.get(key)
+            if not isinstance(value, str) or not value:
+                return None, error
+            strings[key] = value
+        author_uid = row.get("author_uid")
+        if row.get("kind") not in _PAST_FILL_KINDS or not (
+            author_uid is None or isinstance(author_uid, str)
+        ):
+            return None, error
+        fills.append(PastFill(
+            md5=md5.lower(), kind=row["kind"], author_uid=author_uid or None,
+            **strings,
+        ))
+    return fills, None
 
 
 def _attach_image(message: Message, file, filename_stem: str = "qqfallback") -> None:
