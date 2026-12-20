@@ -27,7 +27,7 @@ from ehforwarderbot.utils import get_config_path, get_data_path
 
 from .config import Config
 from .db import PendingRow, Queue
-from .fetch import build_url, close_and_unlink, fetch_sync
+from .fetch import build_url, close_and_unlink, fetch_sync, rkey_of_1407_url
 from .hash_extract import extract_hash_from_filename, extract_hash_from_text
 from .upload import Uploader, copy_to_temp, unlink_quietly
 from .worker import RetryWorker
@@ -146,12 +146,18 @@ class QQImageFallbackMiddleware(Middleware):
                 queue=self.queue,
                 edit_callback=self._deliver_edit,
                 should_stop=self._should_stop,
+                upload_callback=self._submit_upload,
             )
             self.worker.start()
             self.uploader = self._make_uploader()
             if self.uploader is not None:
                 self.uploader.start()
             self._started = True
+
+    def _submit_upload(self, hash_: str, path: str) -> None:
+        uploader = self.uploader
+        if uploader is not None:
+            uploader.submit(hash_, path)
 
     def _make_uploader(self) -> Uploader | None:
         if not self.cfg.upload_enabled():
@@ -404,6 +410,14 @@ class QQImageFallbackMiddleware(Middleware):
     def _handle_good_image(self, message: Message) -> None:
         """Queue a QQ image for upload, and if failures with the same
         hash are pending, hand a copy to the worker to fill them."""
+        worker = self.worker
+        source_url = (getattr(message, "vendor_specific", None) or {}).get(
+            "qq_image_url"
+        )
+        rkey = rkey_of_1407_url(source_url) if source_url else None
+        if rkey and worker is not None:
+            worker.note_rkey(rkey)
+
         hash_ = extract_hash_from_filename(getattr(message, "filename", None))
         file = getattr(message, "file", None)
         if not hash_ or file is None:
@@ -413,7 +427,6 @@ class QQImageFallbackMiddleware(Middleware):
             return
         src_path = str(src_path)
 
-        worker = self.worker
         if worker is not None and self.queue.has_hash(hash_):
             copy = copy_to_temp(src_path)
             if copy is not None and not worker.offer_file(hash_, copy):

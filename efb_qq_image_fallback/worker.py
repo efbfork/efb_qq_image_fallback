@@ -16,8 +16,14 @@ from typing import Callable, Optional
 
 from .config import DEFAULT_WORKER_TEMP_BUDGET_BYTES, Config
 from .db import PendingRow, Queue
-from .fetch import ResponseTooLarge, build_url, close_and_unlink, fetch_sync
-from .upload import unlink_quietly
+from .fetch import (
+    ResponseTooLarge,
+    build_url,
+    close_and_unlink,
+    fetch_sync,
+    nt_url_with_rkey,
+)
+from .upload import file_md5, unlink_quietly
 
 log = logging.getLogger(__name__)
 
@@ -28,8 +34,18 @@ successfully. Worker removes the DB row on True, reschedules on False."""
 
 StopCallback = Callable[[], bool]
 
+UploadCallback = Callable[[str, str], None]
+"""Takes (hash, path) of an image recovered from QQ; must copy the bytes
+before returning."""
+
 # Copies of later good arrivals waiting to fill pending rows.
 _LOCAL_FILES_QUEUE_SIZE = 100
+
+# An rkey seen on a good group image still works for about an hour.
+_FRESH_RKEY_MAX_AGE = 50 * 60
+# NT URLs tried per hash and retry, so one hash with many failed
+# sightings cannot turn a retry into a burst of QQ requests.
+_NT_TRIES_PER_HASH = 3
 
 
 class RetryWorker(threading.Thread):
@@ -39,6 +55,7 @@ class RetryWorker(threading.Thread):
         queue: Queue,
         edit_callback: EditCallback,
         should_stop: Optional[StopCallback] = None,
+        upload_callback: Optional[UploadCallback] = None,
         name: str = "qqimg-fallback-worker",
     ):
         super().__init__(name=name, daemon=True)
@@ -46,7 +63,10 @@ class RetryWorker(threading.Thread):
         self.queue = queue
         self.edit_callback = edit_callback
         self.should_stop = should_stop
+        self.upload_callback = upload_callback
         self._stop_event = threading.Event()
+        self._rkey_lock = threading.Lock()
+        self._fresh_rkey: Optional[tuple[str, float]] = None
         self._refresh_lock = threading.Lock()
         self._edit_times_global: deque[float] = deque()
         self._edit_times_by_chat: dict[str, deque[float]] = defaultdict(deque)
@@ -66,6 +86,20 @@ class RetryWorker(threading.Thread):
             return True
         except stdqueue.Full:
             return False
+
+    def note_rkey(self, rkey: str) -> None:
+        """Remember the rkey of a group image that just downloaded fine.
+        The same rkey seen again keeps its first-seen time."""
+        with self._rkey_lock:
+            if self._fresh_rkey is None or self._fresh_rkey[0] != rkey:
+                self._fresh_rkey = (rkey, time.monotonic())
+
+    def _usable_rkey(self) -> Optional[str]:
+        with self._rkey_lock:
+            fresh = self._fresh_rkey
+        if fresh is None or time.monotonic() - fresh[1] >= _FRESH_RKEY_MAX_AGE:
+            return None
+        return fresh[0]
 
     def run(self) -> None:
         log.info("retry worker started")
@@ -210,6 +244,10 @@ class RetryWorker(threading.Thread):
                         headers=self.cfg.request_headers,
                         raise_on_max_bytes=budget_limited_fetch,
                     )
+                    if file is None:
+                        file = self._fetch_from_qq(
+                            h, group, fetch_max_bytes, budget_limited_fetch
+                        )
                 except ResponseTooLarge:
                     self._defer_all(group)
                     continue
@@ -239,6 +277,49 @@ class RetryWorker(threading.Thread):
         finally:
             for file in payloads.values():
                 close_and_unlink(file)
+
+    def _fetch_from_qq(
+        self,
+        hash_: str,
+        group: list[PendingRow],
+        max_bytes: int,
+        raise_on_max_bytes: bool,
+    ):
+        """Failures that kept an NT image URL can be downloaded from QQ
+        with the newest rkey seen on a good image, which also works
+        for expired URLs. The content must hash to the row's MD5."""
+        rkey = self._usable_rkey()
+        if rkey is None:
+            return None
+        urls: list[str] = []
+        for r in group:
+            url = nt_url_with_rkey(r.message_text, rkey)
+            if url is not None and url not in urls:
+                urls.append(url)
+        for url in urls[:_NT_TRIES_PER_HASH]:
+            if self._should_stop():
+                return None
+            # No request_headers: those are credentials for the backup server.
+            file = fetch_sync(
+                url,
+                timeout=self.cfg.worker_timeout_seconds,
+                max_bytes=max_bytes,
+                raise_on_max_bytes=raise_on_max_bytes,
+            )
+            if file is None:
+                continue
+            if file_md5(file.name) != hash_:
+                log.warning("QQ image for hash=%s has different content; dropped", hash_)
+                close_and_unlink(file)
+                continue
+            log.info("fetched hash=%s from QQ with a fresh rkey", hash_)
+            if self.upload_callback is not None:
+                try:
+                    self.upload_callback(hash_, file.name)
+                except Exception:
+                    log.exception("upload handling failed for hash=%s", hash_)
+            return file
+        return None
 
     def _deliver_rows(self, rows: list[PendingRow], paths: dict[str, str]) -> None:
         for r in _fair_delivery_order(rows):

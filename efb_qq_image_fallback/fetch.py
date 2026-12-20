@@ -7,12 +7,48 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import tempfile
 from typing import IO, Optional
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
 log = logging.getLogger(__name__)
+
+_RKEY_PARAM = re.compile(r"(?<=[?&])rkey=([^&\s]*)")
+_URL_IN_TEXT = re.compile(r"https?://\S+")
+_NT_HOST_SUFFIXES = (".qpic.cn", ".qq.com.cn")
+
+
+def rkey_of_1407_url(url: str) -> Optional[str]:
+    """The raw rkey of a group NT image URL (appid=1407), or None."""
+    query = parse_qs(urlsplit(url).query)
+    if query.get("appid") != ["1407"]:
+        return None
+    match = _RKEY_PARAM.search(url)
+    return match.group(1) if match and match.group(1) else None
+
+
+def nt_url_with_rkey(text: str, rkey: str) -> Optional[str]:
+    """The QQ NT group image URL found in text with its rkey replaced by
+    rkey, or None if text holds no such URL (appid=1407, fileid, QQ host)."""
+    m = _URL_IN_TEXT.search(text or "")
+    if not m:
+        return None
+    url = m.group(0)
+    parts = urlsplit(url)
+    query = parse_qs(parts.query)
+    host = parts.hostname or ""
+    if (
+        query.get("appid") != ["1407"]
+        or not query.get("fileid")
+        or not host.endswith(_NT_HOST_SUFFIXES)
+    ):
+        return None
+    if _RKEY_PARAM.search(url):
+        return _RKEY_PARAM.sub(lambda _: f"rkey={rkey}", url, count=1)
+    return f"{url}&rkey={rkey}"
 
 
 class ResponseTooLarge(Exception):

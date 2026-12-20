@@ -147,6 +147,14 @@ sqlite3 ~/.ehforwarderbot/profiles/default/qqimg.fallback/queue.sqlite \
   text. gchatpic_new, offpic_new, and bare-hex URLs all work. NT-new URLs
   (`multimedia.nt.qq.com.cn`) don't embed the hash, so they can only be
   matched through the filename.
+- **NT images can be fetched from QQ itself**. When a good group image
+  arrives, the slave passes its source URL along
+  (`vendor_specific["qq_image_url"]`) and the middleware keeps its newest
+  rkey. For about 50 minutes after that, each retry of a pending failure
+  whose text holds an NT URL (`appid=1407&fileid=...`) also downloads that
+  file from QQ with the fresh rkey, up to 3 URLs per hash. The image is
+  used only if its MD5 equals the row's hash, and is uploaded like any
+  good image.
 - **Retries have no jitter**. If your server goes down and many messages
   enqueue with the same `first_seen + delay`, they'll all tick at once.
   Fine at this scale (tens of retries per hour peak), but worth noting.
