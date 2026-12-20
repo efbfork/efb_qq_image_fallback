@@ -123,11 +123,46 @@ refresh pass. Scheduled retries still remain as the fallback path.
 If `refresh_api_token` is set, pass it as `?token=...`,
 `X-Refresh-Token`, or `Authorization: Bearer ...`.
 
+### Image identifiers
+
+Every QQ image the middleware sees, whether it arrived fine or as a
+failure text, is also recorded in the `image_sighting` table of the same
+`queue.sqlite`: `md5`, `appid`, `fileid` (the NT file id, never the
+rkey), `fileid_time` (the upload time inside the fileid, unix seconds),
+`chat_module_id`, `chat_uid`, `msg_uid` and `seen_at`. Legacy images
+have no NT file id, so only `md5` and the message are set. The same
+sighting is stored once. A write error is logged and the message goes on
+unchanged.
+
+The Telegram `file_id` is not kept here; ETM's `msglog` has it. Look up
+the row with `slave_origin_uid = 'milkice.qq <chat_uid>'` and
+`slave_message_id = <msg_uid>`; its `file_id` column is the copy
+Telegram holds. An image that was filled later has its own row with
+`slave_message_id = '<msg_uid>.fill'`.
+
+Rows from other sources enter through the running middleware (never by
+opening `queue.sqlite` from a second process). With the refresh API
+enabled:
+
+```bash
+curl -X POST "http://127.0.0.1:8765/identifiers" \
+  -H "Content-Type: application/json" \
+  -d '{"rows":[{"md5":"0123456789abcdef0123456789abcdef","appid":"1407","fileid":"EhS...","chat_module_id":"milkice.qq","chat_uid":"group_1","msg_uid":"group_1_100"}]}'
+```
+
+Only `md5` is required. `fileid_time` is read from the fileid when
+missing; `seen_at` defaults to now. A fileid that is not plain base64url
+(for example one with `&rkey=...` attached) is refused with a 400 that
+names the row. At most 10000 rows per request; the answer is
+`{"ok": true, "received": n, "inserted": m}`, and sending the same rows
+again inserts none. The token rules of `/refresh` apply.
+
 ## Runtime data
 
-- Pending queue: `~/.ehforwarderbot/profiles/<profile>/qqimg.fallback/queue.sqlite`
+- Pending queue and image identifiers: `~/.ehforwarderbot/profiles/<profile>/qqimg.fallback/queue.sqlite`
 
-Safe to delete if you want to blow away in-flight retries. The
+Safe to delete if you want to blow away in-flight retries (it also
+drops the recorded image identifiers). The
 middleware re-creates it on startup.
 
 ## Inspecting the queue

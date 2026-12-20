@@ -40,6 +40,21 @@ CREATE TABLE IF NOT EXISTS pending (
 );
 CREATE INDEX IF NOT EXISTS idx_due ON pending(next_try_at);
 CREATE INDEX IF NOT EXISTS idx_hash ON pending(hash);
+
+CREATE TABLE IF NOT EXISTS image_sighting (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    md5             TEXT NOT NULL,
+    appid           TEXT NOT NULL DEFAULT '',
+    fileid          TEXT NOT NULL DEFAULT '',
+    fileid_time     INTEGER,
+    chat_module_id  TEXT NOT NULL DEFAULT '',
+    chat_uid        TEXT NOT NULL DEFAULT '',
+    msg_uid         TEXT NOT NULL DEFAULT '',
+    seen_at         REAL NOT NULL,
+    UNIQUE(md5, fileid, chat_module_id, chat_uid, msg_uid)
+);
+CREATE INDEX IF NOT EXISTS idx_sighting_msg
+    ON image_sighting(chat_module_id, chat_uid, msg_uid);
 """
 
 
@@ -60,6 +75,21 @@ class PendingRow:
     attempts: int
     next_try_at: float
     kind: str = "placeholder"
+
+
+@dataclass
+class Sighting:
+    """One sighting of a QQ image: its identifiers and the message it came
+    in. fileid never carries an rkey; fileid_time is the upload time inside
+    the fileid, in unix seconds."""
+    md5: str
+    appid: str = ""
+    fileid: str = ""
+    fileid_time: Optional[int] = None
+    chat_module_id: str = ""
+    chat_uid: str = ""
+    msg_uid: str = ""
+    seen_at: float = 0.0
 
 
 class Queue:
@@ -140,6 +170,28 @@ class Queue:
                 return True
             except sqlite3.IntegrityError:
                 return False
+
+    def add_sightings(self, sightings: list[Sighting]) -> int:
+        """Store sightings in one transaction; ones already stored are
+        skipped. Returns how many were new."""
+        now = time.time()
+        with self._lock:
+            before = self._con.total_changes
+            self._con.executemany(
+                """
+                INSERT OR IGNORE INTO image_sighting
+                    (md5, appid, fileid, fileid_time, chat_module_id,
+                     chat_uid, msg_uid, seen_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (s.md5, s.appid, s.fileid, s.fileid_time, s.chat_module_id,
+                     s.chat_uid, s.msg_uid, s.seen_at or now)
+                    for s in sightings
+                ],
+            )
+            self._con.commit()
+            return self._con.total_changes - before
 
     def due(self, limit: int = 100) -> list[PendingRow]:
         now = time.time()
