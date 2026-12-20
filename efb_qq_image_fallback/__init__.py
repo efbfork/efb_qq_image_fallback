@@ -68,6 +68,7 @@ class QQImageFallbackMiddleware(Middleware):
 
     def __init__(self, instance_id: Optional[InstanceID] = None):
         super().__init__(instance_id)
+        _show_info_logs()
 
         cfg_path = get_config_path(self.middleware_id)
         self.cfg = Config.load(cfg_path)
@@ -596,7 +597,7 @@ class QQImageFallbackMiddleware(Middleware):
             kind="text",
         )
         if inserted:
-            log.info(
+            log.debug(
                 "enqueued hash=%s msg=%s chat=%s first_try=+%ds",
                 hash_, message.uid, message.chat.uid, delay,
             )
@@ -664,6 +665,22 @@ class QQImageFallbackMiddleware(Middleware):
 
 
 # --- helpers ----------------------------------------------------------
+
+
+def _show_info_logs() -> None:
+    """EFB prints only ERROR and above unless started with -v. Print this
+    package's INFO and WARNING lines too (each fill, the periodic upload
+    counts); ERROR lines still come from EFB's own handler."""
+    pkg = logging.getLogger(__name__.partition(".")[0])
+    if pkg.handlers or pkg.isEnabledFor(logging.INFO):
+        return
+    handler = logging.StreamHandler(sys.stderr)
+    handler.addFilter(lambda record: record.levelno < logging.ERROR)
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s [%(levelname)s]: %(name)s: %(message)s")
+    )
+    pkg.addHandler(handler)
+    pkg.setLevel(logging.INFO)
 
 
 def _efb_exit_event() -> Optional[threading.Event]:
