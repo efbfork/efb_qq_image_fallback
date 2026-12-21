@@ -19,6 +19,7 @@ log = logging.getLogger(__name__)
 DEFAULT_SCHEDULE = [300, 3600, 21600, 86400, 259200, 604800]
 DEFAULT_WORKER_TEMP_BUDGET_BYTES = 500 * 1024 * 1024
 UPLOAD_PASSWORD_ENV = "QQIMG_WEBDAV_PASSWORD"
+IMPORT_TOKEN_ENV = "QQIMG_IMPORT_TOKEN"
 
 
 @dataclass
@@ -85,6 +86,12 @@ class Config:
     refresh_api_port: int = 8765
     refresh_api_token: str = ""
 
+    # POST /identifiers and /past-fills are refused unless this token is
+    # set and sent. Like the upload password it is never read from this
+    # file: it comes from import_token_file (keep it mode 600) or the
+    # environment variable named by IMPORT_TOKEN_ENV.
+    import_token_file: str = ""
+
     # Upload every received QQ image to the backup server over WebDAV.
     # Files go to {upload_webdav_url}/{upload_base_path}/{h[:2]}/{h[2:4]}/{h}
     # and must then be served at server_base_url, which is checked with
@@ -117,7 +124,7 @@ class Config:
             "fill_quiet_seconds", "worker_temp_budget_bytes", "request_headers", "slave_module_ids",
             "master_module_id",
             "refresh_api_enabled", "refresh_api_host", "refresh_api_port",
-            "refresh_api_token",
+            "refresh_api_token", "import_token_file",
             "upload_webdav_url", "upload_base_path", "upload_user",
             "upload_password_file",
         ):
@@ -136,17 +143,10 @@ class Config:
         return bool(self.upload_webdav_url)
 
     def upload_password(self) -> str:
-        """The password file holds either the bare password or env-style
-        lines with UPLOAD_PASSWORD_ENV=<password>."""
-        if not self.upload_password_file:
-            return os.environ.get(UPLOAD_PASSWORD_ENV, "")
-        path = Path(self.upload_password_file).expanduser()
-        text = path.read_text(encoding="utf-8").strip()
-        for line in text.splitlines():
-            key, sep, value = line.strip().partition("=")
-            if sep and key.strip() == UPLOAD_PASSWORD_ENV:
-                return value.strip().strip("'\"")
-        return text
+        return _read_secret(self.upload_password_file, UPLOAD_PASSWORD_ENV)
+
+    def import_token(self) -> str:
+        return _read_secret(self.import_token_file, IMPORT_TOKEN_ENV)
 
     def next_delay(self, attempts: int) -> Optional[int]:
         """Delay (seconds) before the (attempts+1)-th try, where attempts
@@ -161,3 +161,16 @@ class Config:
         if attempts >= len(self.retry_schedule_seconds):
             return None
         return int(self.retry_schedule_seconds[attempts])
+
+
+def _read_secret(file: str, env_name: str) -> str:
+    """The file holds either the bare secret or env-style lines with
+    <env_name>=<secret>. Without a file, the environment variable is read."""
+    if not file:
+        return os.environ.get(env_name, "")
+    text = Path(file).expanduser().read_text(encoding="utf-8").strip()
+    for line in text.splitlines():
+        key, sep, value = line.strip().partition("=")
+        if sep and key.strip() == env_name:
+            return value.strip().strip("'\"")
+    return text

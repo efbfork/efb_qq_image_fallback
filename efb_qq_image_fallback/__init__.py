@@ -11,6 +11,7 @@ Config: ~/.ehforwarderbot/profiles/<profile>/qqimg.fallback/config.yaml
 """
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import sys
@@ -271,6 +272,11 @@ class QQImageFallbackMiddleware(Middleware):
         if not self.cfg.refresh_api_enabled or self._should_stop():
             return
 
+        try:
+            import_token = self.cfg.import_token()
+        except Exception:
+            log.exception("cannot read import token; imports refused")
+            import_token = ""
         middleware = self
 
         class RefreshHandler(BaseHTTPRequestHandler):
@@ -313,8 +319,7 @@ class QQImageFallbackMiddleware(Middleware):
                 self._write_json(202, {"ok": True, "status": status, "scope": scope})
 
             def _handle_import(self, parse, store) -> None:
-                parsed = urlparse(self.path)
-                if not middleware._refresh_api_authorized(parsed.query, self.headers):
+                if not _import_authorized(self.headers, import_token):
                     self._write_json(403, {"ok": False, "error": "forbidden"})
                     return
                 try:
@@ -710,6 +715,13 @@ def _extract_url_from_text(text: str) -> Optional[str]:
     import re
     m = re.search(r"https?://\S+", text or "")
     return m.group(0) if m else None
+
+
+def _import_authorized(headers, token: str) -> bool:
+    """Imports can post into real chats, so unlike /refresh they are
+    refused while no import token is configured."""
+    sent = headers.get("Authorization", "").encode()
+    return bool(token) and hmac.compare_digest(sent, f"Bearer {token}".encode())
 
 
 def _is_hash_id(value: str) -> bool:

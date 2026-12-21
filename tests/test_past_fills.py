@@ -1,9 +1,11 @@
 import json
+import os
 import tempfile
 import types
 import unittest
 import urllib.error
 import urllib.request
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,6 +21,7 @@ QQImageFallbackMiddleware = middleware_module.QQImageFallbackMiddleware
 MD5 = "0123456789abcdef0123456789abcdef"
 MD5_B = "fedcba9876543210fedcba9876543210"
 CHAT_KEY = "milkice.qq:group_1"
+TOKEN = "s3cret"
 FILL = {
     "md5": MD5.upper(), "chat_module_id": "milkice.qq", "chat_uid": "group_1",
     "msg_uid": "group_1_5", "kind": "placeholder", "author_uid": "alice",
@@ -31,22 +34,19 @@ class PastFillTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.queue = Queue(Path(self.tmp.name) / "queue.sqlite")
         self.addCleanup(self.queue.close)
+        token_file = Path(self.tmp.name) / "import.token"
+        token_file.write_text(TOKEN + "\n", encoding="utf-8")
         self.cfg = Config(
             server_base_url="https://img.example.com/img",
             sync_attempt_on_arrival=False,
             refresh_api_enabled=True,
             refresh_api_port=0,
+            import_token_file=str(token_file),
             edit_rate_limit=0,
             edit_per_chat_rate_limit=0,
             fill_quiet_seconds=60,
         )
-        with (
-            patch.object(Config, "load", return_value=self.cfg),
-            patch.object(middleware_module, "Queue", return_value=self.queue),
-        ):
-            self.mw = QQImageFallbackMiddleware()
-        self.mw._started = True
-        self.addCleanup(self.mw._stop_refresh_api)
+        self.mw = self.start(self.cfg)
         self.delivered = []
         self.worker = RetryWorker(
             self.cfg, self.queue,
@@ -56,11 +56,25 @@ class PastFillTests(unittest.TestCase):
         self.image = Path(self.tmp.name) / "image"
         self.image.write_bytes(b"GIF89a")
 
-    def post(self, body, path="/past-fills"):
-        port = self.mw._refresh_server.server_address[1]
+    def start(self, cfg):
+        with (
+            patch.object(Config, "load", return_value=cfg),
+            patch.object(middleware_module, "Queue", return_value=self.queue),
+            patch.dict(os.environ),
+        ):
+            os.environ.pop("QQIMG_IMPORT_TOKEN", None)
+            mw = QQImageFallbackMiddleware()
+        mw._started = True
+        self.addCleanup(mw._stop_refresh_api)
+        return mw
+
+    def post(self, body, path="/past-fills", token=TOKEN, mw=None, method="POST"):
+        port = (mw or self.mw)._refresh_server.server_address[1]
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
         req = urllib.request.Request(
-            f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(),
-            method="POST",
+            f"http://127.0.0.1:{port}{path}",
+            data=None if body is None else json.dumps(body).encode(),
+            headers=headers, method=method,
         )
         try:
             with urllib.request.urlopen(req) as resp:
@@ -68,9 +82,51 @@ class PastFillTests(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, json.load(e)
 
+    def sightings(self):
+        sql = "SELECT COUNT(*) FROM image_sighting"
+        return self.queue._con.execute(sql).fetchone()[0]
+
     def fill_row(self):
         self.post({"rows": [FILL]})
         return self.queue.all_pending()[0]
+
+    def test_imports_need_the_configured_token(self):
+        for path in ("/past-fills", "/identifiers"):
+            for token in (None, "wrong"):
+                self.assertEqual(
+                    self.post({"rows": [FILL]}, path, token),
+                    (403, {"ok": False, "error": "forbidden"}),
+                )
+        self.assertEqual((self.queue.count(), self.sightings()), (0, 0))
+
+        self.assertEqual(self.post({"rows": [FILL]})[1]["inserted"], 1)
+        self.assertEqual(self.post({"rows": [FILL]}, "/identifiers")[1]["inserted"], 1)
+
+    def test_imports_are_refused_without_a_readable_token(self):
+        unset = self.start(replace(self.cfg, import_token_file=""))
+        with self.assertLogs(middleware_module.log, "ERROR"):
+            unreadable = self.start(
+                replace(self.cfg, import_token_file=str(Path(self.tmp.name) / "none"))
+            )
+
+        for mw in (unset, unreadable):
+            for path in ("/past-fills", "/identifiers"):
+                for token in (None, TOKEN):
+                    status, _ = self.post({"rows": [FILL]}, path, token, mw)
+                    self.assertEqual(status, 403)
+        self.assertEqual((self.queue.count(), self.sightings()), (0, 0))
+
+    def test_refresh_keeps_its_own_token_rules(self):
+        guarded = self.start(replace(self.cfg, refresh_api_token="r-token"))
+        guarded.worker = self.worker
+
+        self.assertEqual(self.post(None, "/refresh", None, method="GET")[0], 202)
+        self.assertEqual(self.post({"ids": [MD5]}, "/refresh", None)[0], 202)
+        self.assertEqual(self.post(None, "/refresh", TOKEN, guarded, "GET")[0], 403)
+        status, _ = self.post(None, "/refresh?token=r-token", None, guarded, "GET")
+        self.assertEqual(status, 202)
+        for mw in (self.mw, guarded):
+            mw._manual_refresh_thread.join(5)
 
     def test_import_stores_pending_rows_once(self):
         text_fill = dict(FILL, md5=MD5_B, msg_uid="group_1_6", kind="text")

@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import tempfile
 import unittest
 import urllib.error
@@ -59,6 +60,7 @@ class IdentifierTests(unittest.TestCase):
         with (
             patch.object(Config, "load", return_value=cfg),
             patch.object(middleware_module, "Queue", return_value=self.queue),
+            patch.dict(os.environ, {"QQIMG_IMPORT_TOKEN": "s3cret"}),
         ):
             self.mw = QQImageFallbackMiddleware()
         self.mw._started = True
@@ -125,6 +127,7 @@ class IdentifierTests(unittest.TestCase):
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/identifiers",
             data=json.dumps(body).encode(),
+            headers={"Authorization": "Bearer s3cret"},
             method="POST",
         )
         try:

@@ -67,9 +67,15 @@ refresh_api_enabled: false
 refresh_api_host: "127.0.0.1"
 refresh_api_port: 8765
 
-# Empty = no token check. If set, pass it as ?token=..., X-Refresh-Token,
-# or Authorization: Bearer ...
+# Empty = no token check on /refresh. If set, pass it as ?token=...,
+# X-Refresh-Token, or Authorization: Bearer ...
 refresh_api_token: ""
+
+# POST /identifiers and /past-fills are refused unless an import token
+# is set and sent as Authorization: Bearer <token>. Mode-600 file with
+# the bare token or a line QQIMG_IMPORT_TOKEN=...
+# Empty = read the QQIMG_IMPORT_TOKEN environment variable.
+import_token_file: ""
 
 # Optional: upload every QQ image that arrives fine to the backup server
 # over WebDAV, at {upload_webdav_url}/{upload_base_path}/{h[:2]}/{h[2:4]}/{h}.
