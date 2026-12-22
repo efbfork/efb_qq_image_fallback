@@ -28,6 +28,24 @@ FILL = {
 }
 
 
+class GroupChat(FakeChat):
+    def __init__(self, **names):
+        super().__init__()
+        self.members = []
+        for uid, name in names.items():
+            self.add_member(name, uid[1:])
+
+    def get_member(self, uid):
+        for member in self.members:
+            if member.uid == uid:
+                return member
+        raise KeyError(uid)
+
+    def add_member(self, name, uid, alias=None):
+        self.members.append(types.SimpleNamespace(uid=uid, name=name, alias=alias))
+        return self.members[-1]
+
+
 class PastFillTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -161,6 +179,8 @@ class PastFillTests(unittest.TestCase):
         for bad in (
             dict(FILL, kind="sticker"),
             dict(FILL, md5="nothex"),
+            dict(FILL, author_name=5),
+            dict(FILL, author_name="Alice", author_uid=None),
             {k: v for k, v in FILL.items() if k != "msg_uid"},
         ):
             status, body = self.post({"rows": [FILL, bad]})
@@ -225,6 +245,67 @@ class PastFillTests(unittest.TestCase):
         self.mw.process_message(sent[0])
 
         self.assertEqual(self.worker._chat_activity, {})
+
+    def shown_author(self, qq_chat, etm_chat, **author):
+        """The (uid, name) a fill is shown with by a master that, like ETM,
+        prefers the member it knows for a uid to the one in the message."""
+        shown = []
+
+        def send(msg):
+            try:
+                member = etm_chat.get_member(msg.author.uid)
+            except KeyError:
+                member = etm_chat.add_member(msg.author.name, msg.author.uid)
+            shown.append((member.uid, member.name))
+
+        coordinator = types.SimpleNamespace(
+            slaves={"milkice.qq": FakeSlave(qq_chat)}, send_message=send,
+            master=types.SimpleNamespace(
+                chat_manager=types.SimpleNamespace(get_chat=lambda *_: etm_chat)
+            ),
+        )
+        self.post({"rows": [dict(FILL, **author)]})
+        row = self.queue.all_pending()[0]
+        with (
+            patch.object(middleware_module, "coordinator", coordinator),
+            open(self.image, "rb") as f,
+        ):
+            self.assertTrue(self.mw._deliver_edit(row, f))
+        self.queue.remove(row.id)
+        return shown[0]
+
+    def test_given_name_is_shown_for_this_fill_only(self):
+        for now_in_group in ({}, {"_12345": "Now"}):
+            for known_to_etm in ({}, {"_12345": "Now"}):
+                with self.subTest(now_in_group=now_in_group, known_to_etm=known_to_etm):
+                    etm_chat = GroupChat(_6="Bob", **known_to_etm)
+
+                    shown = self.shown_author(
+                        GroupChat(**now_in_group), etm_chat,
+                        author_uid="12345", author_name="Then (nick)",
+                    )
+
+                    self.assertEqual(shown, ("12345", "Then (nick)"))
+                    self.assertEqual(
+                        [m.name for m in etm_chat.members], ["Bob", *known_to_etm.values()]
+                    )
+
+    def test_stored_author_key_is_never_the_name(self):
+        key = "milkice.qq 12345 group_1"
+        for uid in ("12345", key, f"milkice.qq {key} group_1"):
+            with self.subTest(uid=uid):
+                self.assertEqual(
+                    self.shown_author(GroupChat(), GroupChat(), author_uid=uid),
+                    ("12345", "12345"),
+                )
+                self.assertEqual(
+                    self.shown_author(GroupChat(_12345="Now"), GroupChat(), author_uid=uid),
+                    ("12345", "Now"),
+                )
+        self.assertEqual(
+            self.shown_author(GroupChat(), GroupChat(), author_uid=key, author_name=key),
+            ("12345", "12345"),
+        )
 
     def test_manual_refresh_without_ids_takes_one_batch(self):
         rows = [dict(FILL, msg_uid=f"group_1_{n}") for n in range(130)]
