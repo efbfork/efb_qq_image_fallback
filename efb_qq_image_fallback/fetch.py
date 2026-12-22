@@ -138,7 +138,9 @@ def build_url(server_base: str, hash_: str) -> str:
 def _store_stream(
     resp: httpx.Response, max_bytes: int, raise_on_max_bytes: bool = False
 ) -> Optional[IO]:
-    tmp = tempfile.NamedTemporaryFile(prefix="qqimg-fb-", delete=False)
+    # Deleted when closed. An arrival-time hit hands the file to the master,
+    # and closing it is the only sign that the master is done with it.
+    tmp = tempfile.NamedTemporaryFile(prefix="qqimg-fb-")
     total = 0
     try:
         for chunk in resp.iter_bytes():
