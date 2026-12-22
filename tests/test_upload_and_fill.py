@@ -24,6 +24,10 @@ worker_module = sys.modules["efb_qq_image_fallback.worker"]
 
 IMAGE = b"GIF89a fake image bytes"
 IMAGE_MD5 = hashlib.md5(IMAGE).hexdigest()
+FAILURE_WITH_LINK = (
+    "[Image download failed locally, but receiving platform may still be able to load it]\n"
+    "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&rkey=def"
+)
 REAL_HTTPX = hasattr(sys.modules["httpx"], "__version__")  # not the test stub
 
 
@@ -186,13 +190,32 @@ class MiddlewareFillTests(unittest.TestCase):
         self.assertTrue(self.mw.worker._local_files.empty())
         self.assertEqual(self.queue.count(), 1)
 
-    def arrival_hit(self):
+    def arrival_hit(self, text="[Image download failed]"):
         self.mw.cfg.sync_attempt_on_arrival = True
-        failure = message(
-            MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image"
-        )
+        failure = message(MsgType.Text, text, filename=f"{IMAGE_MD5}.image")
         with patch.object(middleware_module, "fetch_sync", backup_server_hit):
             return self.mw.process_message(failure)
+
+    def test_arrival_hit_drops_the_failure_text_and_keeps_the_senders(self):
+        for text, caption in (
+            ("[Image download failed]", ""),
+            (FAILURE_WITH_LINK, ""),
+            (f"look\n{FAILURE_WITH_LINK}\nfrom https://x/y", "look\n\nfrom https://x/y"),
+        ):
+            with self.subTest(text=text):
+                picture = self.arrival_hit(text)
+                self.assertIn(picture.type, (MsgType.Image, MsgType.Animation))
+                self.assertEqual(picture.text, caption)
+
+    def test_arrival_miss_keeps_the_failure_text(self):
+        self.mw.cfg.sync_attempt_on_arrival = True
+        failure = message(MsgType.Text, FAILURE_WITH_LINK, filename=f"{IMAGE_MD5}.image")
+        with patch.object(middleware_module, "fetch_sync", return_value=None):
+            out = self.mw.process_message(failure)
+
+        self.assertEqual((out.type, out.text), (MsgType.Text, FAILURE_WITH_LINK))
+        [row] = self.queue.all_pending()
+        self.assertEqual(row.message_text, FAILURE_WITH_LINK)
 
     def test_arrival_hit_file_stays_for_a_later_upload_then_goes(self):
         waiting = [self.arrival_hit()]

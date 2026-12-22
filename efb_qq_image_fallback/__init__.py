@@ -14,6 +14,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import re
 import sys
 import threading
 import time
@@ -54,6 +55,8 @@ log = logging.getLogger(__name__)
 _FAIL_MARKERS = (
     "[Image download failed",    # catches the patched form
 )
+# The whole failure text, with the image link on the line below it.
+_FAIL_TEXT = re.compile(r"\[Image download failed[^\]\n]*\](?:\nhttps?://\S+)?")
 
 
 # Set in vendor_specific of the messages this middleware sends itself, so
@@ -575,6 +578,7 @@ class QQImageFallbackMiddleware(Middleware):
                 log.info("sync fallback hit: hash=%s chat=%s msg=%s",
                          hash_, message.chat.uid, message.uid)
                 _attach_image(message, file)
+                message.text = _FAIL_TEXT.sub("", original_text).strip()
                 return message
             log.debug("sync fallback miss: hash=%s", hash_)
 
