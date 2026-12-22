@@ -19,6 +19,8 @@ MsgType = middleware_module.MsgType
 QQImageFallbackMiddleware = middleware_module.QQImageFallbackMiddleware
 RetryWorker = middleware_module.RetryWorker
 Uploader = middleware_module.Uploader
+fetch_module = sys.modules["efb_qq_image_fallback.fetch"]
+worker_module = sys.modules["efb_qq_image_fallback.worker"]
 
 IMAGE = b"GIF89a fake image bytes"
 IMAGE_MD5 = hashlib.md5(IMAGE).hexdigest()
@@ -48,6 +50,13 @@ class FakeUploader:
 
     def submit(self, hash_, path):
         self.submitted.append((hash_, path))
+
+
+def backup_server_hit(*_args, **_kwargs):
+    """fetch_sync for an image the backup server has."""
+    return fetch_module._store_stream(
+        types.SimpleNamespace(iter_bytes=lambda: [IMAGE]), max_bytes=0
+    )
 
 
 def message(type_, text="", filename=None, path=None, uid="group_1_100"):
@@ -176,6 +185,64 @@ class MiddlewareFillTests(unittest.TestCase):
         self.assertFalse(copy.exists())
         self.assertTrue(self.mw.worker._local_files.empty())
         self.assertEqual(self.queue.count(), 1)
+
+    def arrival_hit(self):
+        self.mw.cfg.sync_attempt_on_arrival = True
+        failure = message(
+            MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image"
+        )
+        with patch.object(middleware_module, "fetch_sync", backup_server_hit):
+            return self.mw.process_message(failure)
+
+    def test_arrival_hit_file_stays_for_a_later_upload_then_goes(self):
+        waiting = [self.arrival_hit()]
+        path = Path(waiting[0].path)
+        uploaded = []
+
+        def upload():
+            msg = waiting.pop()
+            uploaded.append((msg.file.read(), Path(msg.path).read_bytes()))
+            msg.file.close()
+
+        thread = threading.Thread(target=upload)
+        thread.start()
+        thread.join()
+
+        self.assertEqual(uploaded, [(IMAGE, IMAGE)])
+        self.assertFalse(path.exists())
+
+    def test_arrival_hit_file_goes_with_a_message_the_master_refuses(self):
+        refused = self.arrival_hit()
+        path = Path(refused.path)
+        self.assertTrue(path.exists())
+
+        del refused  # never read and never closed
+
+        self.assertFalse(path.exists())
+
+    def test_late_fill_file_goes_after_delivery_and_after_a_refusal(self):
+        for refusal, rows_left in ((None, 0), (RuntimeError("refused"), 1)):
+            with self.subTest(refusal=refusal):
+                self.mw.process_message(message(
+                    MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image"
+                ))
+                seen = []
+
+                def send(msg, seen=seen, refusal=refusal):
+                    seen.append((msg.path, Path(msg.path).read_bytes()))
+                    if refusal:
+                        raise refusal
+
+                with (
+                    patch.object(middleware_module.coordinator, "send_message", send),
+                    patch.object(worker_module, "fetch_sync", backup_server_hit),
+                ):
+                    self.mw.worker.refresh_all_pending()
+
+                [(path, content)] = seen
+                self.assertEqual(content, IMAGE)
+                self.assertFalse(Path(path).exists())
+                self.assertEqual(self.queue.count(), rows_left)
 
     def test_placeholder_rows_are_edited_in_place(self):
         self.queue.enqueue(
