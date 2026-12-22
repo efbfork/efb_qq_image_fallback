@@ -17,6 +17,7 @@ import logging
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
@@ -657,7 +658,8 @@ class QQImageFallbackMiddleware(Middleware):
                 edit.edit = True
                 edit.edit_media = True
 
-            coordinator.send_message(edit)
+            with _given_name_shown(row, author):
+                coordinator.send_message(edit)
             log.info(
                 "delivered %s hash=%s msg=%s chat=%s",
                 "reply" if row.kind == "text" else "edit",
@@ -782,7 +784,7 @@ def _parse_sightings(payload) -> tuple[Optional[list[Sighting]], Optional[str]]:
 def _parse_past_fills(payload) -> tuple[Optional[list[PastFill]], Optional[str]]:
     """Validate an import body: {"rows": [...]} or a bare list. A row needs
     md5, chat_module_id, chat_uid, msg_uid and kind (placeholder|text);
-    author_uid is optional."""
+    author_uid is optional, and so is author_name next to it."""
     rows = payload.get("rows") if isinstance(payload, dict) else payload
     if not isinstance(rows, list):
         return None, "rows_must_be_array"
@@ -802,14 +804,16 @@ def _parse_past_fills(payload) -> tuple[Optional[list[PastFill]], Optional[str]]
             if not isinstance(value, str) or not value:
                 return None, error
             strings[key] = value
-        author_uid = row.get("author_uid")
-        if row.get("kind") not in _PAST_FILL_KINDS or not (
-            author_uid is None or isinstance(author_uid, str)
+        author_uid, author_name = row.get("author_uid"), row.get("author_name")
+        if (
+            row.get("kind") not in _PAST_FILL_KINDS
+            or not all(v is None or isinstance(v, str) for v in (author_uid, author_name))
+            or (author_name and not author_uid)
         ):
             return None, error
         fills.append(PastFill(
             md5=md5.lower(), kind=row["kind"], author_uid=author_uid or None,
-            **strings,
+            author_name=author_name or None, **strings,
         ))
     return fills, None
 
@@ -855,24 +859,55 @@ def _author_info(author) -> tuple[Optional[str], Optional[str], Optional[str], s
     )
 
 
+def _without_author_key(value: str, row: PendingRow) -> str:
+    """The uid inside a stored author key ("<module> <uid> <chat uid>", or
+    one wrapped in another), which is never a name to show; any other value
+    as it is."""
+    prefix, suffix = f"{row.chat_module_id} ", f" {row.chat_uid}"
+    while value.startswith(prefix) and value.endswith(suffix):
+        value = value[len(prefix):-len(suffix)]
+    return value
+
+
 def _resolve_author(chat, row: PendingRow):
     if row.author_uid:
+        uid = _without_author_key(row.author_uid, row)
+        if row.author_kind == "named":
+            return chat.add_member(name=_without_author_key(row.author_name, row), uid=uid)
         try:
-            return chat.get_member(row.author_uid)
+            return chat.get_member(uid)
         except KeyError:
             pass
 
-        name = row.author_name or row.author_uid
+        name = row.author_name or uid
         alias = row.author_alias or None
         if row.author_kind == "self":
             if getattr(chat, "self", None) is not None:
                 return chat.self
             return chat.add_self()
         if row.author_kind == "system":
-            return chat.add_system_member(name=name, alias=alias, uid=row.author_uid)
-        return chat.add_member(name=name, alias=alias, uid=row.author_uid)
+            return chat.add_system_member(name=name, alias=alias, uid=uid)
+        return chat.add_member(name=name, alias=alias, uid=uid)
 
     return _best_effort_author(chat)
+
+
+@contextmanager
+def _given_name_shown(row: PendingRow, author):
+    """ETM keeps one member per uid and shows the first name it saw for it.
+    Take that member out of its list while a fill with a given name is sent:
+    the fill shows the given name, the sender's other messages keep theirs."""
+    manager = row.author_kind == "named" and getattr(coordinator.master, "chat_manager", None)
+    chat = manager and manager.get_chat(row.chat_module_id, row.chat_uid)
+    if not chat:
+        yield
+        return
+    known = [m for m in chat.members if m.uid == author.uid]
+    chat.members = [m for m in chat.members if m.uid != author.uid]
+    try:
+        yield
+    finally:
+        chat.members = [m for m in chat.members if m.uid != author.uid] + known
 
 
 def _best_effort_author(chat):

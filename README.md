@@ -202,6 +202,13 @@ the same rows again inserts none. At most 10000 rows per request; the
 answer is `{"ok": true, "received": n, "inserted": m}`. The import
 token is required, as for `/identifiers`.
 
+A row whose `author_uid` is given (the plain QQ number) can also carry
+`author_name`. The fill then shows exactly that name as its sender, for
+example `Card (Nick)`, even if the sender has left the group or changed
+their name since. Without it the fill shows the sender's current name in
+the group, or the QQ number if they have left. Leave it out for private
+chats and for your own messages.
+
 Any delivery, for imported and live rows alike, waits until its QQ chat
 has had no QQ message for `fill_quiet_seconds` (default 180; 0 turns the
 wait off). A row whose chat is busy is pushed back without counting as

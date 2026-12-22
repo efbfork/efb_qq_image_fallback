@@ -95,13 +95,15 @@ class Sighting:
 @dataclass
 class PastFill:
     """An image that failed in the past and should be filled in: the
-    message it belongs to and how to deliver it (kind, as in pending)."""
+    message it belongs to and how to deliver it (kind, as in pending).
+    author_name, if given, is the name shown for author_uid."""
     md5: str
     chat_module_id: str
     chat_uid: str
     msg_uid: str
     kind: str
     author_uid: Optional[str] = None
+    author_name: Optional[str] = None
 
 
 class Queue:
@@ -194,12 +196,15 @@ class Queue:
                 """
                 INSERT OR IGNORE INTO pending
                     (hash, msg_uid, chat_module_id, chat_uid, author_uid,
-                     first_seen, attempts, next_try_at, kind)
-                VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+                     author_name, author_kind, first_seen, attempts,
+                     next_try_at, kind)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                 """,
                 [
                     (f.md5, f.msg_uid, f.chat_module_id, f.chat_uid,
-                     f.author_uid, now, now, f.kind)
+                     f.author_uid, f.author_name,
+                     "named" if f.author_name else "member",
+                     now, now, f.kind)
                     for f in fills
                 ],
             )
