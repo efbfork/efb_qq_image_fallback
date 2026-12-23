@@ -29,6 +29,8 @@ FAILURE_WITH_LINK = (
     "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&rkey=def"
 )
 STICKER_MARK = "blueset.telegram.qq_sticker"  # as the QQ slave sets it and ETM reads it
+SHOP_ID = "c47badad66f4e29d83d058e2b816f3a8"
+SHOP_URL = f"https://gxh.vip.qq.com/club/item/parcel/item/c4/{SHOP_ID}/raw300.gif"
 REAL_HTTPX = hasattr(sys.modules["httpx"], "__version__")  # not the test stub
 
 
@@ -321,6 +323,63 @@ class MiddlewareFillTests(unittest.TestCase):
         self.assertEqual(edit.uid, "group_1_5")
         self.assertTrue(edit.edit and edit.edit_media)
         self.assertIsNone(getattr(edit, "target", None))
+
+    def failed_shop_sticker(self):
+        failure = message(MsgType.Text, "[drink tea]", filename=SHOP_ID)
+        failure.vendor_specific = {"qq_image_url": SHOP_URL}
+        return failure
+
+    def test_failed_shop_sticker_is_retried_at_qq_and_edited_in_place(self):
+        self.mw.cfg.sync_attempt_on_arrival = True
+        self.mw.cfg.request_headers = {"Authorization": "secret"}
+        requests, answers = [], [None, backup_server_hit()]
+
+        def fetch(url, headers=None, **_):
+            requests.append((url, headers))
+            return answers.pop(0)
+
+        with (
+            patch.object(middleware_module, "fetch_sync", fetch),
+            patch.object(worker_module, "fetch_sync", fetch),
+        ):
+            out = self.mw.process_message(self.failed_shop_sticker())
+            self.assertEqual((out.type, out.text), (MsgType.Text, "[drink tea]"))
+            self.assertEqual(requests, [])
+
+            self.queue.defer(self.queue.all_pending()[0].id, 0)  # due now
+            self.mw.worker._tick()
+            self.assertEqual(self.sent, [])
+
+            self.queue.close()  # restart
+            self.queue = self.mw.queue = self.mw.worker.queue = Queue(self.queue.path)
+            [row] = self.queue.all_pending()
+            self.assertEqual(row.attempts, 1)
+            self.assertAlmostEqual(
+                row.next_try_at, time.time() + self.mw.cfg.retry_schedule_seconds[1], delta=30
+            )
+            self.queue.defer(row.id, 0)
+            self.mw.worker._tick()
+
+        # Neither the backup server nor its credentials were used.
+        self.assertEqual(requests, [(SHOP_URL, None)] * 2)
+        [edit] = self.sent
+        self.assertEqual(edit.uid, "group_1_100")
+        self.assertTrue(edit.edit and edit.edit_media and edit.vendor_specific["qqimg_fill"])
+        self.assertEqual(self.queue.count(), 0)
+
+    def test_good_shop_sticker_fills_a_failed_one_and_is_not_uploaded(self):
+        self.mw.process_message(self.failed_shop_sticker())
+        good = message(MsgType.Animation, filename=f"{SHOP_ID}.gif",
+                       path=self.image_file(), uid="group_2_7")
+        good.vendor_specific = {"qq_image_url": SHOP_URL}
+
+        self.mw.process_message(good)
+        good.file.close()
+        self.mw.worker._fill_from_local_files()
+
+        self.assertEqual([(m.uid, m.edit) for m in self.sent], [("group_1_100", True)])
+        self.assertEqual(self.queue.count(), 0)
+        self.assertEqual(self.mw.uploader.submitted, [])
 
     def test_images_without_qq_md5_are_ignored(self):
         msg = message(MsgType.Image, filename="photo.jpg", path=self.image_file())

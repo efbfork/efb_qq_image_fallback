@@ -10,7 +10,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 from test_middleware_lifecycle import middleware_module
-from test_upload_and_fill import FakeChat, FakeSlave, message
+from test_upload_and_fill import (
+    SHOP_ID,
+    SHOP_URL,
+    FakeChat,
+    FakeSlave,
+    backup_server_hit,
+    message,
+    worker_module,
+)
 
 Config = middleware_module.Config
 Queue = middleware_module.Queue
@@ -181,12 +189,26 @@ class PastFillTests(unittest.TestCase):
             dict(FILL, md5="nothex"),
             dict(FILL, author_name=5),
             dict(FILL, author_name="Alice", author_uid=None),
+            dict(FILL, url=SHOP_URL),  # the address of another sticker
+            dict(FILL, md5=SHOP_ID, url=SHOP_URL.replace("gxh.vip.qq.com", "example.com")),
             {k: v for k, v in FILL.items() if k != "msg_uid"},
         ):
             status, body = self.post({"rows": [FILL, bad]})
             self.assertEqual((status, body["error"]), (400, "invalid_row_1"))
 
         self.assertEqual(self.queue.count(), 0)
+
+    def test_imported_shop_sticker_is_read_from_its_address(self):
+        shop = dict(FILL, md5=SHOP_ID, msg_uid="group_1_6", url=SHOP_URL)
+        self.post({"rows": [FILL, shop]})
+        with patch.object(worker_module, "fetch_sync", side_effect=backup_server_hit) as fetch:
+            self.worker.refresh_all_pending()
+
+        self.assertEqual(
+            sorted(call.args[0] for call in fetch.call_args_list),
+            [SHOP_URL, f"https://img.example.com/img/01/23/{MD5}"],
+        )
+        self.assertEqual(len(self.delivered), 2)
 
     def test_busy_chat_defers_delivery_until_quiet(self):
         row = self.fill_row()

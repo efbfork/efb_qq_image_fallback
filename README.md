@@ -27,6 +27,10 @@ every QQ image the bridge receives to that server.
      the optional local refresh API.
    Queue rows from older versions point at a grey placeholder image;
    those are still edited in place (`edit=True, edit_media=True`).
+   A shop sticker that failed arrives as a text with its name and, in
+   `vendor_specific["qq_image_url"]`, its address on `gxh.vip.qq.com`.
+   It is retried on the same schedule from that address, never from the
+   fallback server, and edited into its message.
 6. After the last scheduled attempt, the entry is dropped.
 
 If uploads are configured, every QQ image that arrives fine is also
@@ -201,6 +205,10 @@ reply). A message that already has a pending row is skipped, so sending
 the same rows again inserts none. At most 10000 rows per request; the
 answer is `{"ok": true, "received": n, "inserted": m}`. The import
 token is required, as for `/identifiers`.
+
+For a shop sticker that arrived as its name, use kind `placeholder`, put
+the sticker's id in `md5` and add `url`, its address on `gxh.vip.qq.com`
+(the one that contains the id; any other is refused with a 400).
 
 A row whose `author_uid` is given (the plain QQ number) can also carry
 `author_name`. The fill then shows exactly that name as its sender, for

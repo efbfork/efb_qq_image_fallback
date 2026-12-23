@@ -22,6 +22,7 @@ from .fetch import (
     close_and_unlink,
     fetch_sync,
     nt_url_with_rkey,
+    shop_sticker_id,
 )
 from .upload import file_md5, unlink_quietly
 
@@ -251,7 +252,9 @@ class RetryWorker(threading.Thread):
                 if self._should_stop():
                     break
                 group = by_hash[h]
-                url = build_url(self.cfg.server_base_url, h)
+                # The backup server's file for a shop sticker is not a picture.
+                shop_url = next((r.original_url for r in group if shop_sticker_id(r.original_url)), None)
+                url = shop_url or build_url(self.cfg.server_base_url, h)
                 budget = _worker_temp_budget(self.cfg)
                 fetch_max_bytes = int(self.cfg.max_bytes)
                 budget_limited_fetch = False
@@ -276,7 +279,7 @@ class RetryWorker(threading.Thread):
                         url,
                         timeout=self.cfg.worker_timeout_seconds,
                         max_bytes=fetch_max_bytes,
-                        headers=self.cfg.request_headers,
+                        headers=None if shop_url else self.cfg.request_headers,
                         raise_on_max_bytes=budget_limited_fetch,
                     )
                     if file is None:

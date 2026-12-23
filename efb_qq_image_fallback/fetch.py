@@ -22,6 +22,7 @@ _URL_IN_TEXT = re.compile(r"https?://\S+")
 _NT_HOST_SUFFIXES = (".qpic.cn", ".qq.com.cn")
 _APPID = re.compile(r"[0-9]+")
 _FILEID = re.compile(r"[A-Za-z0-9_-]+")
+_SHOP_STICKER_URL = re.compile(r"https?://gxh\.vip\.qq\.com/\S*/([0-9a-f]{32})/[^/\s]+")
 
 
 def redact(text: object) -> str:
@@ -110,6 +111,13 @@ def nt_url_with_rkey(text: str, rkey: str) -> Optional[str]:
     if _RKEY_PARAM.search(url):
         return _RKEY_PARAM.sub(lambda _: f"rkey={rkey}", url, count=1)
     return f"{url}&rkey={rkey}"
+
+
+def shop_sticker_id(url: str | None) -> str | None:
+    """The id in the address of a QQ shop sticker (not its picture's MD5),
+    or None for any other address."""
+    match = _SHOP_STICKER_URL.fullmatch(url or "")
+    return match.group(1) if match else None
 
 
 class ResponseTooLarge(Exception):
