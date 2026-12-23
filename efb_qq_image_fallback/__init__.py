@@ -62,6 +62,9 @@ _FAIL_TEXT = re.compile(r"\[Image download failed[^\]\n]*\](?:\nhttps?://\S+)?")
 # Set in vendor_specific of the messages this middleware sends itself, so
 # they do not count as QQ activity.
 _FILL_MARK = "qqimg_fill"
+# Set in vendor_specific by the QQ slave on a picture that QQ marks as a
+# sticker, failed or not; ETM sends an image with it as a sticker.
+_STICKER_MARK = "blueset.telegram.qq_sticker"
 
 _PAST_FILL_KINDS = ("placeholder", "text")
 
@@ -605,6 +608,7 @@ class QQImageFallbackMiddleware(Middleware):
             original_url=original_url,
             first_try_at=_t.time() + delay,
             kind="text",
+            sticker=(getattr(message, "vendor_specific", None) or {}).get(_STICKER_MARK) is True,
         )
         if inserted:
             log.debug(
@@ -648,6 +652,8 @@ class QQImageFallbackMiddleware(Middleware):
             _attach_image(edit, fresh_file, filename_stem=row.hash)
             edit.deliver_to = coordinator.master
             edit.vendor_specific = {_FILL_MARK: True}
+            if row.sticker:
+                edit.vendor_specific[_STICKER_MARK] = True
             if row.kind == "text":
                 target = Message()
                 target.chat = chat
