@@ -5,6 +5,7 @@ Survives middleware restarts. One row per (chat_uid, msg_uid) pair.
 kind says how a recovered image is delivered: 'placeholder' rows point
 at an image message that is edited in place; 'text' rows point at a
 failure text, which gets the image as a reply.
+sticker is 1 if QQ marked the picture as a sticker.
 """
 from __future__ import annotations
 
@@ -36,6 +37,7 @@ CREATE TABLE IF NOT EXISTS pending (
     attempts        INTEGER NOT NULL DEFAULT 0,
     next_try_at     REAL NOT NULL,
     kind            TEXT NOT NULL DEFAULT 'placeholder',
+    sticker         INTEGER NOT NULL DEFAULT 0,
     UNIQUE(chat_module_id, chat_uid, msg_uid)
 );
 CREATE INDEX IF NOT EXISTS idx_due ON pending(next_try_at);
@@ -75,6 +77,7 @@ class PendingRow:
     attempts: int
     next_try_at: float
     kind: str = "placeholder"
+    sticker: int = 0
 
 
 @dataclass
@@ -137,6 +140,7 @@ class Queue:
                 "kind",
                 "ALTER TABLE pending ADD COLUMN kind TEXT NOT NULL DEFAULT 'placeholder'",
             ),
+            ("sticker", "ALTER TABLE pending ADD COLUMN sticker INTEGER NOT NULL DEFAULT 0"),
         )
         for name, sql in migrations:
             if name not in columns:
@@ -160,6 +164,7 @@ class Queue:
         original_url: Optional[str],
         first_try_at: float,
         kind: str = "placeholder",
+        sticker: bool = False,
     ) -> bool:
         """Insert a pending entry. Returns True if inserted, False if it
         was already present (same chat+msg). Idempotent by design.
@@ -173,12 +178,12 @@ class Queue:
                         (hash, msg_uid, chat_module_id, chat_uid,
                          message_text, author_uid, author_name, author_alias,
                          author_kind, original_url, first_seen, attempts, next_try_at,
-                         kind)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                         kind, sticker)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                     """,
                     (hash_, msg_uid, chat_module_id, chat_uid,
                      message_text, author_uid, author_name, author_alias,
-                     author_kind, original_url, now, first_try_at, kind),
+                     author_kind, original_url, now, first_try_at, kind, sticker),
                 )
                 self._con.commit()
                 return True
@@ -240,7 +245,8 @@ class Queue:
                 """
                 SELECT id, hash, msg_uid, chat_module_id, chat_uid,
                        message_text, author_uid, author_name, author_alias,
-                       author_kind, original_url, first_seen, attempts, next_try_at, kind
+                       author_kind, original_url, first_seen, attempts, next_try_at, kind,
+                       sticker
                 FROM pending
                 WHERE next_try_at <= ?
                 ORDER BY next_try_at ASC
@@ -256,7 +262,8 @@ class Queue:
                 """
                 SELECT id, hash, msg_uid, chat_module_id, chat_uid,
                        message_text, author_uid, author_name, author_alias,
-                       author_kind, original_url, first_seen, attempts, next_try_at, kind
+                       author_kind, original_url, first_seen, attempts, next_try_at, kind,
+                       sticker
                 FROM pending
                 ORDER BY next_try_at ASC
                 LIMIT ?
@@ -274,7 +281,8 @@ class Queue:
                 f"""
                 SELECT id, hash, msg_uid, chat_module_id, chat_uid,
                        message_text, author_uid, author_name, author_alias,
-                       author_kind, original_url, first_seen, attempts, next_try_at, kind
+                       author_kind, original_url, first_seen, attempts, next_try_at, kind,
+                       sticker
                 FROM pending
                 WHERE hash IN ({placeholders})
                 ORDER BY next_try_at ASC

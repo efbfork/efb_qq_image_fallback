@@ -28,6 +28,7 @@ FAILURE_WITH_LINK = (
     "[Image download failed locally, but receiving platform may still be able to load it]\n"
     "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&rkey=def"
 )
+STICKER_MARK = "blueset.telegram.qq_sticker"  # as the QQ slave sets it and ETM reads it
 REAL_HTTPX = hasattr(sys.modules["httpx"], "__version__")  # not the test stub
 
 
@@ -266,6 +267,43 @@ class MiddlewareFillTests(unittest.TestCase):
                 self.assertEqual(content, IMAGE)
                 self.assertFalse(Path(path).exists())
                 self.assertEqual(self.queue.count(), rows_left)
+
+    def test_late_fill_of_a_marked_failure_carries_the_sticker_mark(self):
+        worker = self.mw.worker
+        for vendor_specific, marked in (({STICKER_MARK: True}, True), ({}, False)):
+            for deliver in (
+                worker._tick,
+                worker.refresh_all_pending,
+                lambda: worker.refresh_pending_hashes([IMAGE_MD5]),
+            ):
+                with self.subTest(marked=marked, deliver=deliver):
+                    failure = message(
+                        MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image"
+                    )
+                    failure.vendor_specific = vendor_specific
+                    self.mw.process_message(failure)
+                    self.queue.defer(self.queue.all_pending()[0].id, 0)  # due now
+                    with patch.object(worker_module, "fetch_sync", backup_server_hit):
+                        deliver()
+
+                    fill = self.sent.pop()
+                    self.assertEqual(fill.target.uid, "group_1_100")
+                    self.assertEqual(fill.vendor_specific.get(STICKER_MARK, False), marked)
+
+    def test_row_queued_before_the_sticker_column_is_filled_unmarked(self):
+        self.mw.process_message(
+            message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image")
+        )
+        self.queue._con.execute("ALTER TABLE pending DROP COLUMN sticker")
+        self.queue.close()
+
+        upgraded = Queue(self.queue.path)
+        self.addCleanup(upgraded.close)
+        [row] = upgraded.all_pending()
+        with open(self.image_file(), "rb") as f:
+            self.assertTrue(self.mw._deliver_edit(row, f))
+
+        self.assertNotIn(STICKER_MARK, self.sent[0].vendor_specific)
 
     def test_placeholder_rows_are_edited_in_place(self):
         self.queue.enqueue(
