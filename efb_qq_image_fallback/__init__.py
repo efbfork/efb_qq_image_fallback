@@ -40,6 +40,7 @@ from .fetch import (
     nt_ids_of_url,
     redact,
     rkey_of_1407_url,
+    shop_sticker_id,
 )
 from .hash_extract import extract_hash_from_filename, extract_hash_from_text
 from .upload import Uploader, copy_to_temp, unlink_quietly
@@ -144,9 +145,14 @@ class QQImageFallbackMiddleware(Middleware):
                 log.exception("good image handling failed; passing message on")
             return message
 
-        # Filter: only messages that look like the slave's image-failure text.
+        # Filter: only messages that look like the slave's image-failure text,
+        # and the name of a shop sticker that comes with its address.
         if message.type != MsgType.Text:
             return message
+        shop_url = (getattr(message, "vendor_specific", None) or {}).get("qq_image_url")
+        sticker_id = shop_sticker_id(shop_url)
+        if sticker_id:
+            return self._handle_failure(message, sticker_id, shop_url)
         if not message.text or not any(m in message.text for m in _FAIL_MARKERS):
             return message
 
@@ -497,8 +503,9 @@ class QQImageFallbackMiddleware(Middleware):
         if rkey and worker is not None:
             worker.note_rkey(rkey)
 
-        hash_ = extract_hash_from_filename(getattr(message, "filename", None))
-        if hash_:
+        sticker_id = shop_sticker_id(source_url)
+        hash_ = sticker_id or extract_hash_from_filename(getattr(message, "filename", None))
+        if hash_ and not sticker_id:
             self._record_sighting(message, hash_, source_url)
         file = getattr(message, "file", None)
         if not hash_ or file is None:
@@ -514,7 +521,7 @@ class QQImageFallbackMiddleware(Middleware):
                 unlink_quietly(copy)
                 log.info("fill queue full; hash=%s left to scheduled retries", hash_)
 
-        if self.uploader is not None:
+        if self.uploader is not None and not sticker_id:
             self.uploader.submit(hash_, src_path)
 
     def _record_sighting(
@@ -552,18 +559,20 @@ class QQImageFallbackMiddleware(Middleware):
 
     # --- failure path ---------------------------------------------------
 
-    def _handle_failure(self, message: Message, hash_: str) -> Message:
+    def _handle_failure(self, message: Message, hash_: str, shop_url: str | None = None) -> Message:
         """Try the fallback server once (if enabled); on a hit the failure
         text becomes the real image. On a miss the text stays as it is
         and the hash is queued, so the image can be sent as a reply later.
+        A shop sticker is only queued: the worker reads it from shop_url
+        and edits it into the message.
         """
-        original_url = _extract_url_from_text(message.text)
+        original_url = shop_url or _extract_url_from_text(message.text)
         original_text = message.text or ""
         author_uid, author_name, author_alias, author_kind = _author_info(
             message.author
         )
 
-        if self.cfg.sync_attempt_on_arrival:
+        if self.cfg.sync_attempt_on_arrival and not shop_url:
             # Synchronous attempt — bounded by sync_timeout. Happens in
             # whatever thread the slave is using; fine because httpx
             # Client releases the GIL during network I/O.
@@ -607,7 +616,7 @@ class QQImageFallbackMiddleware(Middleware):
             author_kind=author_kind,
             original_url=original_url,
             first_try_at=_t.time() + delay,
-            kind="text",
+            kind="placeholder" if shop_url else "text",
             sticker=(getattr(message, "vendor_specific", None) or {}).get(_STICKER_MARK) is True,
         )
         if inserted:
@@ -621,8 +630,8 @@ class QQImageFallbackMiddleware(Middleware):
 
     def _deliver_edit(self, row: PendingRow, fresh_file) -> bool:
         """Called by RetryWorker with the recovered image. A placeholder
-        image is edited in place; a failure text gets the image as a
-        reply quoting it (a text message cannot become an image).
+        image or a shop sticker's name is edited in place; a failure text
+        gets the image as a reply quoting it.
         """
         if self._should_stop():
             return False
@@ -794,7 +803,8 @@ def _parse_sightings(payload) -> tuple[Optional[list[Sighting]], Optional[str]]:
 def _parse_past_fills(payload) -> tuple[Optional[list[PastFill]], Optional[str]]:
     """Validate an import body: {"rows": [...]} or a bare list. A row needs
     md5, chat_module_id, chat_uid, msg_uid and kind (placeholder|text);
-    author_uid is optional, and so is author_name next to it."""
+    author_uid is optional, and so is author_name next to it. For a shop
+    sticker, md5 is the sticker's id and url its address."""
     rows = payload.get("rows") if isinstance(payload, dict) else payload
     if not isinstance(rows, list):
         return None, "rows_must_be_array"
@@ -814,16 +824,17 @@ def _parse_past_fills(payload) -> tuple[Optional[list[PastFill]], Optional[str]]
             if not isinstance(value, str) or not value:
                 return None, error
             strings[key] = value
-        author_uid, author_name = row.get("author_uid"), row.get("author_name")
+        author_uid, author_name, url = (row.get(k) for k in ("author_uid", "author_name", "url"))
         if (
             row.get("kind") not in _PAST_FILL_KINDS
-            or not all(v is None or isinstance(v, str) for v in (author_uid, author_name))
+            or not all(v is None or isinstance(v, str) for v in (author_uid, author_name, url))
             or (author_name and not author_uid)
+            or (url and shop_sticker_id(url) != md5.lower())
         ):
             return None, error
         fills.append(PastFill(
             md5=md5.lower(), kind=row["kind"], author_uid=author_uid or None,
-            author_name=author_name or None, **strings,
+            author_name=author_name or None, url=url, **strings,
         ))
     return fills, None
 

@@ -3,8 +3,9 @@
 Survives middleware restarts. One row per (chat_uid, msg_uid) pair.
 
 kind says how a recovered image is delivered: 'placeholder' rows point
-at an image message that is edited in place; 'text' rows point at a
-failure text, which gets the image as a reply.
+at an image message, or at the name a failed shop sticker arrived as,
+that is edited in place; 'text' rows point at a failure text, which gets
+the image as a reply.
 sticker is 1 if QQ marked the picture as a sticker.
 """
 from __future__ import annotations
@@ -99,7 +100,8 @@ class Sighting:
 class PastFill:
     """An image that failed in the past and should be filled in: the
     message it belongs to and how to deliver it (kind, as in pending).
-    author_name, if given, is the name shown for author_uid."""
+    author_name, if given, is the name shown for author_uid. url is the
+    address of a shop sticker, whose md5 is its id."""
     md5: str
     chat_module_id: str
     chat_uid: str
@@ -107,6 +109,7 @@ class PastFill:
     kind: str
     author_uid: Optional[str] = None
     author_name: Optional[str] = None
+    url: str | None = None
 
 
 class Queue:
@@ -201,15 +204,15 @@ class Queue:
                 """
                 INSERT OR IGNORE INTO pending
                     (hash, msg_uid, chat_module_id, chat_uid, author_uid,
-                     author_name, author_kind, first_seen, attempts,
-                     next_try_at, kind)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                     author_name, author_kind, original_url, first_seen,
+                     attempts, next_try_at, kind)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                 """,
                 [
                     (f.md5, f.msg_uid, f.chat_module_id, f.chat_uid,
                      f.author_uid, f.author_name,
                      "named" if f.author_name else "member",
-                     now, now, f.kind)
+                     f.url, now, now, f.kind)
                     for f in fills
                 ],
             )
