@@ -258,8 +258,10 @@ sqlite3 ~/.ehforwarderbot/profiles/default/qqimg.fallback/queue.sqlite \
   arrives, the slave passes its source URL along
   (`vendor_specific["qq_image_url"]`) and the middleware keeps its newest
   rkey. For about 50 minutes after that, each retry of a pending failure
-  whose text holds an NT URL (`appid=1407&fileid=...`) also downloads that
-  file from QQ with the fresh rkey, up to 3 URLs per hash. The image is
+  whose text holds an NT URL of a group image also downloads that file from
+  QQ with the fresh rkey, up to 3 URLs per hash. The appid inside the
+  `fileid` tells whether it is one (1407), as the label in the URL can be
+  wrong; a fileid without a readable appid goes by the label. The image is
   used only if its MD5 equals the row's hash, and is uploaded like any
   good image.
 - **Retries have no jitter**. If your server goes down and many messages

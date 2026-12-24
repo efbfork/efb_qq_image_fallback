@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import sys
 import tempfile
@@ -16,6 +17,7 @@ MsgType = middleware_module.MsgType
 QQImageFallbackMiddleware = middleware_module.QQImageFallbackMiddleware
 RetryWorker = middleware_module.RetryWorker
 worker_module = sys.modules["efb_qq_image_fallback.worker"]
+fetch_module = sys.modules["efb_qq_image_fallback.fetch"]
 
 IMAGE = b"\x89PNG fake nt image"
 IMAGE_MD5 = hashlib.md5(IMAGE).hexdigest()
@@ -24,6 +26,15 @@ FAILURE_TEXT = (
     "[Image download failed locally, but receiving platform may still be able "
     "to load it]\n" + OLD_URL
 )
+
+
+def nt_url(label: int, appid: int, rkey: str = "OLD") -> str:
+    """An image URL labelled label whose fileid holds appid (field 4)."""
+    raw = b"\x12\x04abcd\x20" + bytes([appid & 0x7F | 0x80, appid >> 7])
+    fileid = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    return (
+        f"https://multimedia.nt.qq.com.cn/download?appid={label}&fileid={fileid}&rkey={rkey}"
+    )
 
 
 def temp_file(data: bytes):
@@ -71,7 +82,7 @@ class NTFillTests(unittest.TestCase):
             self.worker.refresh_all_pending()
 
     def qq_requests(self):
-        return [u for u, _ in self.requests if "qpic.cn" in u]
+        return [u for u, _ in self.requests if not u.startswith("https://img.example.com/")]
 
     def test_fresh_rkey_fills_row_and_uploads(self):
         self.enqueue()
@@ -88,6 +99,27 @@ class NTFillTests(unittest.TestCase):
         self.assertEqual(self.queue.count(), 0)
         # The backup server's credentials are not sent to QQ.
         self.assertEqual([h for u, h in self.requests if "qpic.cn" in u], [None])
+
+    def test_1407_file_labelled_1406_is_asked_as_1407(self):
+        self.enqueue("[Image download failed]\n" + nt_url(1406, 1407))
+        self.worker.note_rkey("FRESH")
+
+        self.run_refresh()
+
+        self.assertEqual(self.qq_requests(), [nt_url(1407, 1407, "FRESH")])
+        self.assertEqual([data for _, data in self.sent], [IMAGE])
+
+    def test_1406_file_is_not_asked_with_the_1407_key(self):
+        for label in (1406, 1407):
+            self.enqueue(
+                "[Image download failed]\n" + nt_url(label, 1406),
+                msg_uid=f"group_1_{label}",
+            )
+        self.worker.note_rkey("FRESH")
+
+        self.run_refresh()
+
+        self.assertEqual(self.qq_requests(), [])
 
     def test_no_or_stale_rkey_makes_no_qq_request(self):
         self.enqueue()
@@ -150,6 +182,15 @@ class NTFillTests(unittest.TestCase):
         msg.file.close()
 
         self.assertEqual(self.worker._usable_rkey(), "NEWEST")
+
+    def test_rkey_is_taken_only_if_label_and_file_are_1407(self):
+        for label, appid, rkey in (
+            (1407, 1407, "KEY"), (1406, 1407, None), (1407, 1406, None),
+        ):
+            with self.subTest(label=label, appid=appid):
+                self.assertEqual(
+                    fetch_module.rkey_of_1407_url(nt_url(label, appid, "KEY")), rkey
+                )
 
 
 if __name__ == "__main__":

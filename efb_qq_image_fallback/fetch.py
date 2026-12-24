@@ -18,6 +18,7 @@ import httpx
 log = logging.getLogger(__name__)
 
 _RKEY_PARAM = re.compile(r"(?<=[?&])rkey=([^&\s]*)")
+_APPID_PARAM = re.compile(r"(?<=[?&])appid=[^&\s]*")
 _URL_IN_TEXT = re.compile(r"https?://\S+")
 _NT_HOST_SUFFIXES = (".qpic.cn", ".qq.com.cn")
 _APPID = re.compile(r"[0-9]+")
@@ -30,17 +31,34 @@ def redact(text: object) -> str:
 
 
 def rkey_of_1407_url(url: str) -> Optional[str]:
-    """The raw rkey of a group NT image URL (appid=1407), or None."""
+    """The raw rkey of a group NT image URL, or None. The URL and its fileid
+    must both say 1407: with a wrong label the kind of the rkey is unknown."""
     query = parse_qs(urlsplit(url).query)
-    if query.get("appid") != ["1407"]:
+    if query.get("appid") != ["1407"] or not _is_1407_file(query):
         return None
     match = _RKEY_PARAM.search(url)
     return match.group(1) if match and match.group(1) else None
 
 
+def _is_1407_file(query: dict[str, list[str]]) -> bool:
+    """Whether the image of an NT URL opens with appid=1407 and its rkey. The
+    appid inside the fileid (field 4) decides, as the URL's own can be wrong;
+    that one counts only if the fileid holds none."""
+    appid = _fileid_number((query.get("fileid") or [""])[0], 4)
+    if appid in (1406, 1407):
+        return appid == 1407
+    return query.get("appid") == ["1407"]
+
+
 def fileid_upload_time(fileid: str) -> Optional[int]:
-    """The upload time (unix seconds) inside an NT fileid, or None. The
-    fileid is urlsafe base64 of a protobuf; field 5 is the time in us."""
+    """The upload time (unix seconds) inside an NT fileid (field 5, in us),
+    or None."""
+    return (_fileid_number(fileid, 5) or 0) // 1_000_000 or None
+
+
+def _fileid_number(fileid: str, wanted: int) -> int | None:
+    """The number in field wanted of an NT fileid, which is urlsafe base64
+    of a protobuf, or None."""
     try:
         data = base64.urlsafe_b64decode(fileid + "=" * (-len(fileid) % 4))
         i = 0
@@ -61,8 +79,8 @@ def fileid_upload_time(fileid: str) -> Optional[int]:
             field, wire = key >> 3, key & 7
             if wire == 0:
                 value = varint()
-                if field == 5:
-                    return value // 1_000_000 or None
+                if field == wanted:
+                    return value
             elif wire == 2:
                 length = varint()
                 i += length
@@ -93,8 +111,8 @@ def nt_ids_of_url(url: str) -> Optional[tuple[str, str]]:
 
 
 def nt_url_with_rkey(text: str, rkey: str) -> Optional[str]:
-    """The QQ NT group image URL found in text with its rkey replaced by
-    rkey, or None if text holds no such URL (appid=1407, fileid, QQ host)."""
+    """The QQ NT group image URL found in text, as appid=1407 and with its rkey
+    replaced by rkey, or None if text holds no such URL (1407 file, QQ host)."""
     m = _URL_IN_TEXT.search(text or "")
     if not m:
         return None
@@ -103,11 +121,12 @@ def nt_url_with_rkey(text: str, rkey: str) -> Optional[str]:
     query = parse_qs(parts.query)
     host = parts.hostname or ""
     if (
-        query.get("appid") != ["1407"]
+        not _is_1407_file(query)
         or not query.get("fileid")
         or not host.endswith(_NT_HOST_SUFFIXES)
     ):
         return None
+    url = _APPID_PARAM.sub("appid=1407", url, count=1)
     if _RKEY_PARAM.search(url):
         return _RKEY_PARAM.sub(lambda _: f"rkey={rkey}", url, count=1)
     return f"{url}&rkey={rkey}"
