@@ -201,6 +201,10 @@ def fetch_sync(
             with client.stream("GET", url, headers=headers or {}) as resp:
                 if resp.status_code == 404:
                     log.debug("fallback 404 for %s", redact(url))
+                    # QQ has only a still picture of some shop stickers.
+                    still = url.replace("/raw300.gif", "/300x300.png")
+                    if still != url and shop_sticker_id(url):
+                        return fetch_sync(still, timeout, max_bytes, headers, raise_on_max_bytes)
                     return None
                 if resp.status_code != 200:
                     log.info("fallback HTTP %d for %s", resp.status_code, redact(url))
