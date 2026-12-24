@@ -551,8 +551,7 @@ class QQImageFallbackMiddleware(Middleware):
 
     def import_past_fills(self, fills: list[PastFill]) -> int:
         """Queue past fills (from the local API) like any pending row; the
-        worker delivers them under the usual throttle and quiet wait.
-        Returns how many were new."""
+        worker delivers them. Returns how many were new."""
         if not self._started:
             self._lazy_start()
         return self.queue.add_past_fills(fills)

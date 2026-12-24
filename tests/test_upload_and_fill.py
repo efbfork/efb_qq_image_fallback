@@ -87,8 +87,6 @@ class MiddlewareFillTests(unittest.TestCase):
         cfg = Config(
             server_base_url="https://img.example.com/img",
             sync_attempt_on_arrival=False,
-            edit_rate_limit=0,
-            edit_per_chat_rate_limit=0,
             fill_quiet_seconds=0,
         )
         with (

@@ -76,8 +76,6 @@ class RetryWorker(threading.Thread):
         self._refresh_lock = threading.Lock()
         # chat key -> time.monotonic() of its latest QQ message.
         self._chat_activity: dict[str, float] = {}
-        self._edit_times_global: deque[float] = deque()
-        self._edit_times_by_chat: dict[str, deque[float]] = defaultdict(deque)
         # (hash, path, time.monotonic() when offered)
         self._local_files: stdqueue.Queue[tuple[str, str, float]] = stdqueue.Queue(
             maxsize=_LOCAL_FILES_QUEUE_SIZE
@@ -97,7 +95,7 @@ class RetryWorker(threading.Thread):
             return False
 
     def note_chat_activity(self, module_id: str, chat_uid: str) -> None:
-        """A QQ message just passed in this chat: deliveries into it wait."""
+        """A QQ message just passed in this chat: replies into it wait."""
         self._chat_activity[f"{module_id}:{chat_uid}"] = time.monotonic()
 
     def note_rkey(self, rkey: str) -> None:
@@ -117,12 +115,14 @@ class RetryWorker(threading.Thread):
     def run(self) -> None:
         log.info("retry worker started")
         while not self._should_stop():
+            found = False
             try:
-                self._tick()
+                found = self._tick()
             except Exception:
                 log.exception("unexpected error in worker tick")
-            # Sleep in small slices so stop() is responsive
-            self._sleep(self.cfg.poll_interval_seconds)
+            # More entries may be due after a batch, so sleep only when none were.
+            if not found:
+                self._sleep(self.cfg.poll_interval_seconds)
         while True:
             try:
                 _, path, _ = self._local_files.get_nowait()
@@ -150,17 +150,19 @@ class RetryWorker(threading.Thread):
             log.debug("worker stop callback failed", exc_info=True)
             return False
 
-    def _tick(self) -> None:
+    def _tick(self) -> bool:
+        """Process one batch of due entries. Returns whether there were any."""
         if not self._refresh_lock.acquire(blocking=False):
             log.debug("worker: refresh already running; skipping scheduled tick")
-            return
+            return False
         try:
             self._fill_from_local_files()
             rows = self.queue.due(limit=_BATCH_SIZE)
             if not rows:
-                return
+                return False
             log.debug("worker: %d due entries", len(rows))
             self._process_rows(rows, reschedule_misses=True)
+            return True
         finally:
             self._refresh_lock.release()
 
@@ -360,8 +362,8 @@ class RetryWorker(threading.Thread):
         return None
 
     def _deliver_rows(self, rows: list[PendingRow], paths: dict[str, str]) -> int:
-        """Deliver rows under the throttle. Returns how many were deferred
-        because their chat woke up meanwhile."""
+        """Deliver rows. Returns how many were deferred because their chat
+        woke up meanwhile."""
         deferred = 0
         for r in _fair_delivery_order(rows):
             if self._should_stop():
@@ -369,10 +371,7 @@ class RetryWorker(threading.Thread):
             path = paths.get(r.hash)
             if path is None:
                 continue
-            self._wait_for_edit_slot(r)
-            if self._should_stop():
-                break
-            # The chat may have woken up while the row waited for its slot.
+            # The chat may have woken up during the downloads and the rows before.
             if self._defer_if_busy(r):
                 deferred += 1
                 continue
@@ -401,11 +400,11 @@ class RetryWorker(threading.Thread):
             self.queue.defer(r.id, next_at)
 
     def _defer_if_busy(self, row: PendingRow) -> bool:
-        """Push the row back until its chat has been quiet long enough.
-        Returns True if it was deferred."""
+        """Push a row that is sent as a reply back until its chat has been
+        quiet long enough. Returns True if it was deferred."""
         quiet = float(self.cfg.fill_quiet_seconds)
         last = self._chat_activity.get(_chat_key(row))
-        if quiet <= 0 or last is None:
+        if row.kind != "text" or quiet <= 0 or last is None:
             return False
         wait = quiet - (time.monotonic() - last)
         if wait <= 0:
@@ -425,31 +424,6 @@ class RetryWorker(threading.Thread):
             return
         next_at = time.time() + delay
         self.queue.reschedule(r.id, new_attempts, next_at)
-
-    def _wait_for_edit_slot(self, row: PendingRow) -> None:
-        while not self._should_stop():
-            now = time.monotonic()
-            global_wait = _rate_limit_wait(
-                self._edit_times_global, now, int(self.cfg.edit_rate_limit),
-                float(self.cfg.edit_rate_window_seconds),
-            )
-            chat_key = _chat_key(row)
-            chat_wait = _rate_limit_wait(
-                self._edit_times_by_chat[chat_key], now,
-                int(self.cfg.edit_per_chat_rate_limit),
-                float(self.cfg.edit_per_chat_rate_window_seconds),
-            )
-            wait_seconds = max(global_wait, chat_wait)
-            if wait_seconds <= 0:
-                self._edit_times_global.append(now)
-                self._edit_times_by_chat[chat_key].append(now)
-                return
-
-            log.debug(
-                "rate limiting fallback edits before chat=%s; waiting %.1fs",
-                row.chat_uid, wait_seconds,
-            )
-            self._sleep(wait_seconds)
 
 
 def _group_by_hash(rows: list[PendingRow]) -> dict[str, list[PendingRow]]:
@@ -504,19 +478,3 @@ def _worker_temp_budget(cfg: Config) -> int:
     if budget <= 0:
         return DEFAULT_WORKER_TEMP_BUDGET_BYTES
     return budget
-
-
-def _rate_limit_wait(
-    timestamps: deque[float],
-    now: float,
-    limit: int,
-    window_seconds: float,
-) -> float:
-    if limit <= 0 or window_seconds <= 0:
-        timestamps.clear()
-        return 0.0
-    while timestamps and now - timestamps[0] >= window_seconds:
-        timestamps.popleft()
-    if len(timestamps) < limit:
-        return 0.0
-    return window_seconds - (now - timestamps[0])

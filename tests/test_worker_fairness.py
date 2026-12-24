@@ -1,4 +1,3 @@
-from collections import deque
 import importlib.util
 import sys
 import tempfile
@@ -72,7 +71,6 @@ Config = config.Config
 DEFAULT_WORKER_TEMP_BUDGET_BYTES = config.DEFAULT_WORKER_TEMP_BUDGET_BYTES
 PendingRow = db.PendingRow
 _fair_delivery_order = worker._fair_delivery_order
-_rate_limit_wait = worker._rate_limit_wait
 _worker_temp_budget = worker._worker_temp_budget
 RetryWorker = worker.RetryWorker
 
@@ -114,21 +112,6 @@ class WorkerFairnessTests(unittest.TestCase):
             "hash-a", "hash-b", "hash-c", "hash-a", "hash-b",
         ])
 
-    def test_rate_limit_wait_can_be_disabled(self) -> None:
-        timestamps = deque([1.0, 2.0])
-
-        wait = _rate_limit_wait(timestamps, now=3.0, limit=0, window_seconds=60.0)
-
-        self.assertEqual(wait, 0.0)
-        self.assertEqual(list(timestamps), [])
-
-    def test_rate_limit_wait_returns_remaining_window(self) -> None:
-        timestamps = deque([1.0, 2.0])
-
-        wait = _rate_limit_wait(timestamps, now=3.0, limit=2, window_seconds=10.0)
-
-        self.assertEqual(wait, 8.0)
-
     def test_sleep_honors_external_stop_callback(self) -> None:
         stop = threading.Event()
         worker = RetryWorker(
@@ -159,7 +142,7 @@ class ConfigTests(unittest.TestCase):
 
         self.assertEqual(_worker_temp_budget(cfg), DEFAULT_WORKER_TEMP_BUDGET_BYTES)
 
-    def test_loads_worker_throttle_and_budget_fields(self) -> None:
+    def test_config_with_the_removed_edit_limits_still_loads(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "config.yaml"
             path.write_text(
@@ -177,10 +160,6 @@ class ConfigTests(unittest.TestCase):
             cfg = Config.load(path)
 
         self.assertEqual(cfg.server_base_url, "https://img.example.com/img")
-        self.assertEqual(cfg.edit_rate_limit, 3)
-        self.assertEqual(cfg.edit_rate_window_seconds, 30.0)
-        self.assertEqual(cfg.edit_per_chat_rate_limit, 1)
-        self.assertEqual(cfg.edit_per_chat_rate_window_seconds, 45.0)
         self.assertEqual(cfg.worker_temp_budget_bytes, 1048576)
 
 

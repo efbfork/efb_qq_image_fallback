@@ -42,8 +42,6 @@ class NTFillTests(unittest.TestCase):
         cfg = Config(
             server_base_url="https://img.example.com/img",
             request_headers={"Authorization": "secret"},
-            edit_rate_limit=0,
-            edit_per_chat_rate_limit=0,
         )
         self.sent = []
         self.uploaded = []

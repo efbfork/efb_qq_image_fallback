@@ -52,16 +52,9 @@ class Config:
     # If a fetched image exceeds this many bytes, drop it. 0 disables.
     max_bytes: int = 50 * 1024 * 1024
 
-    # Background fallback edit throttles. These keep retry traffic below
-    # the realtime Telegram send path during concentrated repair bursts.
-    edit_rate_limit: int = 5
-    edit_rate_window_seconds: float = 60.0
-    edit_per_chat_rate_limit: int = 2
-    edit_per_chat_rate_window_seconds: float = 60.0
-
-    # A recovered image is only delivered into a QQ chat that has had no
-    # QQ message for this many seconds, so fills stay out of live
-    # conversations. 0 disables the wait.
+    # A recovered image that is sent as a reply waits until its QQ chat has
+    # had no QQ message for this many seconds, so it stays out of live
+    # conversations. 0 disables the wait. Edits never wait.
     fill_quiet_seconds: float = 180.0
 
     # Maximum fetched payload bytes retained by one worker batch.
@@ -119,10 +112,8 @@ class Config:
         for k in (
             "server_base_url", "retry_schedule_seconds", "poll_interval_seconds",
             "sync_attempt_on_arrival", "sync_timeout_seconds", "worker_timeout_seconds",
-            "max_bytes", "edit_rate_limit", "edit_rate_window_seconds",
-            "edit_per_chat_rate_limit", "edit_per_chat_rate_window_seconds",
-            "fill_quiet_seconds", "worker_temp_budget_bytes", "request_headers", "slave_module_ids",
-            "master_module_id",
+            "max_bytes", "fill_quiet_seconds", "worker_temp_budget_bytes",
+            "request_headers", "slave_module_ids", "master_module_id",
             "refresh_api_enabled", "refresh_api_host", "refresh_api_port",
             "refresh_api_token", "import_token_file",
             "upload_webdav_url", "upload_base_path", "upload_user",

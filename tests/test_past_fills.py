@@ -68,8 +68,6 @@ class PastFillTests(unittest.TestCase):
             refresh_api_enabled=True,
             refresh_api_port=0,
             import_token_file=str(token_file),
-            edit_rate_limit=0,
-            edit_per_chat_rate_limit=0,
             fill_quiet_seconds=60,
         )
         self.mw = self.start(self.cfg)
@@ -112,8 +110,8 @@ class PastFillTests(unittest.TestCase):
         sql = "SELECT COUNT(*) FROM image_sighting"
         return self.queue._con.execute(sql).fetchone()[0]
 
-    def fill_row(self):
-        self.post({"rows": [FILL]})
+    def fill_row(self, kind="placeholder"):
+        self.post({"rows": [dict(FILL, kind=kind)]})
         return self.queue.all_pending()[0]
 
     def test_imports_need_the_configured_token(self):
@@ -210,8 +208,16 @@ class PastFillTests(unittest.TestCase):
         )
         self.assertEqual(len(self.delivered), 2)
 
-    def test_busy_chat_defers_delivery_until_quiet(self):
+    def test_edit_goes_out_at_once_in_a_busy_chat(self):
         row = self.fill_row()
+        self.mw.process_message(message(MsgType.Text, "hello"))
+
+        self.worker._deliver_rows([row], {MD5: str(self.image)})
+
+        self.assertEqual(self.delivered, [row.id])
+
+    def test_busy_chat_defers_a_reply_until_quiet(self):
+        row = self.fill_row("text")
         self.mw.process_message(message(MsgType.Text, "hello"))
 
         self.worker._deliver_rows([row], {MD5: str(self.image)})
@@ -228,19 +234,21 @@ class PastFillTests(unittest.TestCase):
         self.assertEqual(self.delivered, [row.id])
         self.assertEqual(self.queue.count(), 0)
 
-    def test_chat_waking_up_during_the_slot_wait_defers_the_row(self):
-        row = self.fill_row()
-        self.worker._wait_for_edit_slot = lambda r: self.mw.process_message(
-            message(MsgType.Text, "hello")
-        )
+    def test_chat_waking_up_during_the_download_defers_the_reply(self):
+        self.fill_row("text")
 
-        self.worker._deliver_rows([row], {MD5: str(self.image)})
+        def download(*_args, **_kwargs):
+            self.mw.process_message(message(MsgType.Text, "hello"))
+            return backup_server_hit()
+
+        with patch.object(worker_module, "fetch_sync", download):
+            self.worker._tick()
 
         self.assertEqual(self.delivered, [])
         self.assertEqual(self.queue.count(), 1)
 
     def test_other_chats_and_zero_quiet_time_deliver(self):
-        row = self.fill_row()
+        row = self.fill_row("text")
         self.mw.process_message(message(MsgType.Text, "hello"))
         other = type(row)(**{**row.__dict__, "chat_uid": "group_2"})
 
@@ -339,6 +347,16 @@ class PastFillTests(unittest.TestCase):
 
         self.assertEqual(len(taken), 100)
         self.assertEqual(self.queue.count(), 130)
+
+    def test_backlog_is_worked_through_without_the_poll_wait(self):
+        self.post({"rows": [dict(FILL, msg_uid=f"group_1_{n}") for n in range(230)]})
+        slept_at = []
+        self.worker._sleep = lambda _s: slept_at.append(len(self.delivered)) or self.worker.stop()
+
+        with patch.object(worker_module, "fetch_sync", backup_server_hit):
+            self.worker.run()
+
+        self.assertEqual(slept_at, [230])
 
 
 if __name__ == "__main__":
