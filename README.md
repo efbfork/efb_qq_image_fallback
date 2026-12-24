@@ -104,7 +104,7 @@ and must be served at `{server_base_url}/{h[:2]}/{h[2:4]}/{h}`. The
 password is never put in `config.yaml`: `upload_password_file` (mode 600)
 holds either the bare password or a line `QQIMG_WEBDAV_PASSWORD=...`;
 without it the `QQIMG_WEBDAV_PASSWORD` environment variable is used.
-Uploads wait in a bounded in-memory queue of 200 images; when it is full,
+Uploads wait in a bounded in-memory queue of 1000 images; when it is full,
 new images are not uploaded (counted as failed).
 
 ### Local refresh API

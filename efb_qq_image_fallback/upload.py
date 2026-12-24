@@ -28,8 +28,9 @@ log = logging.getLogger(__name__)
 # the copy and the HEAD request.
 _KNOWN_CACHE_SIZE = 10000
 _STATS_INTERVAL_SECONDS = 900
-# Images waiting for upload (each a temp copy, ~0.5 MB on average).
-_QUEUE_SIZE = 200
+# Images waiting for upload (each a temp copy, ~0.6 MB on average, so a
+# full queue takes ~0.6 GB in the temp directory).
+_QUEUE_SIZE = 1000
 
 
 def copy_to_temp(src_path: str) -> str | None:
