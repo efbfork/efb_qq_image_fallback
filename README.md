@@ -189,7 +189,7 @@ again inserts none. The import token is required (see above).
 Failures from before the middleware ran can be filled in too. Rows
 enter through the running middleware (never by opening `queue.sqlite`
 from a second process) and become ordinary pending rows, delivered with
-the same retry schedule and throttle:
+the same retry schedule:
 
 ```bash
 curl -X POST "http://127.0.0.1:8765/past-fills" \
@@ -217,12 +217,17 @@ their name since. Without it the fill shows the sender's current name in
 the group, or the QQ number if they have left. Leave it out for private
 chats and for your own messages.
 
-Any delivery, for imported and live rows alike, waits until its QQ chat
-has had no QQ message for `fill_quiet_seconds` (default 180; 0 turns the
-wait off). A row whose chat is busy is pushed back without counting as
-a failed attempt. The copy of a later good arrival is kept until such
-a chat is quiet, for at most an hour. The activity is tracked in memory,
-so after a restart every chat counts as quiet.
+For imported and live rows alike, an image that is edited into its
+message is sent as soon as it is found. The middleware does not limit how
+fast these edits go out, because ETM already keeps to Telegram's limits
+for each bot and chat.
+
+An image that is sent as a reply waits until its QQ chat has had no QQ
+message for `fill_quiet_seconds` (default 180; 0 turns the wait off). A
+reply whose chat is busy is pushed back without counting as a failed
+attempt. The copy of a later good arrival is kept until such a chat is
+quiet, for at most an hour. The activity is tracked in memory, so after a
+restart every chat counts as quiet.
 
 ## Runtime data
 
