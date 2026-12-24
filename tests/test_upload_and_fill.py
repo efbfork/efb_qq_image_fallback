@@ -1,3 +1,4 @@
+import functools
 import hashlib
 import os
 import sys
@@ -364,6 +365,48 @@ class MiddlewareFillTests(unittest.TestCase):
         self.assertEqual(edit.uid, "group_1_100")
         self.assertTrue(edit.edit and edit.edit_media and edit.vendor_specific["qqimg_fill"])
         self.assertEqual(self.queue.count(), 0)
+
+    @unittest.skipUnless(REAL_HTTPX, "httpx not installed")
+    def test_still_picture_fills_a_shop_sticker_only_if_qq_has_no_gif(self):
+        httpx = fetch_module.httpx
+        still_url = SHOP_URL.replace("raw300.gif", "300x300.png")
+        no_gif = httpx.Response(302, headers={"Location": "https://p.qpic.cn/raw300.gif"})
+        for gif_answer, filled_with in (
+            (no_gif, b"still"),
+            (httpx.Response(200, content=IMAGE), IMAGE),
+        ):
+            with self.subTest(filled_with=filled_with):
+                # No answer at first: that does not say whether there is a GIF.
+                gif_answers = [httpx.ConnectTimeout("handshake timed out"), gif_answer]
+                requests, fills = [], []
+
+                def answer(request, gif_answers=gif_answers, requests=requests):
+                    requests.append(str(request.url))
+                    if request.url == SHOP_URL:
+                        result = gif_answers.pop(0)
+                        if isinstance(result, Exception):
+                            raise result
+                        return result
+                    if request.url == still_url:
+                        return httpx.Response(200, content=b"still")
+                    return httpx.Response(404)
+
+                def send(msg, fills=fills):
+                    fills.append((msg.uid, msg.edit, Path(msg.path).read_bytes()))
+
+                client = functools.partial(httpx.Client, transport=httpx.MockTransport(answer))
+                self.mw.process_message(self.failed_shop_sticker())
+                with (
+                    patch.object(httpx, "Client", client),
+                    patch.object(middleware_module.coordinator, "send_message", send),
+                ):
+                    self.mw.worker.refresh_all_pending()
+                    self.assertEqual((requests, fills), ([SHOP_URL], []))
+                    self.mw.worker.refresh_all_pending()
+
+                self.assertEqual(fills, [("group_1_100", True, filled_with)])
+                self.assertEqual(still_url in requests, filled_with == b"still")
+                self.assertEqual(self.queue.count(), 0)
 
     def test_good_shop_sticker_fills_a_failed_one_and_is_not_uploaded(self):
         self.mw.process_message(self.failed_shop_sticker())

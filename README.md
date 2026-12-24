@@ -30,7 +30,8 @@ every QQ image the bridge receives to that server.
    A shop sticker that failed arrives as a text with its name and, in
    `vendor_specific["qq_image_url"]`, its address on `gxh.vip.qq.com`.
    It is retried on the same schedule from that address, never from the
-   fallback server, and edited into its message.
+   fallback server, and edited into its message. If QQ answers 404 for its
+   `raw300.gif`, the still `300x300.png` is used.
 6. After the last scheduled attempt, the entry is dropped.
 
 If uploads are configured, every QQ image that arrives fine is also
