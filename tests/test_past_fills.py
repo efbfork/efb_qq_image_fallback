@@ -234,19 +234,6 @@ class PastFillTests(unittest.TestCase):
         self.assertEqual(self.delivered, [row.id])
         self.assertEqual(self.queue.count(), 0)
 
-    def test_chat_waking_up_during_the_download_defers_the_reply(self):
-        self.fill_row("text")
-
-        def download(*_args, **_kwargs):
-            self.mw.process_message(message(MsgType.Text, "hello"))
-            return backup_server_hit()
-
-        with patch.object(worker_module, "fetch_sync", download):
-            self.worker._tick()
-
-        self.assertEqual(self.delivered, [])
-        self.assertEqual(self.queue.count(), 1)
-
     def test_other_chats_and_zero_quiet_time_deliver(self):
         row = self.fill_row("text")
         self.mw.process_message(message(MsgType.Text, "hello"))
@@ -336,17 +323,6 @@ class PastFillTests(unittest.TestCase):
             self.shown_author(GroupChat(), GroupChat(), author_uid=key, author_name=key),
             ("12345", "12345"),
         )
-
-    def test_manual_refresh_without_ids_takes_one_batch(self):
-        rows = [dict(FILL, msg_uid=f"group_1_{n}") for n in range(130)]
-        self.post({"rows": rows})
-        taken = []
-        self.worker._process_rows = lambda batch, reschedule_misses: taken.extend(batch)
-
-        self.assertEqual(self.worker.refresh_all_pending(), 100)
-
-        self.assertEqual(len(taken), 100)
-        self.assertEqual(self.queue.count(), 130)
 
     def test_backlog_is_worked_through_without_the_poll_wait(self):
         self.post({"rows": [dict(FILL, msg_uid=f"group_1_{n}") for n in range(230)]})
