@@ -11,14 +11,12 @@ Config: ~/.ehforwarderbot/profiles/<profile>/qqimg.fallback/config.yaml
 """
 from __future__ import annotations
 
-import hmac
 import json
 import logging
 import re
 import sys
 import threading
 import time
-from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
@@ -30,13 +28,12 @@ from ehforwarderbot.types import InstanceID, ModuleID
 from ehforwarderbot.utils import get_config_path, get_data_path
 
 from .config import Config
-from .db import PastFill, PendingRow, Queue, Sighting
+from .db import PendingRow, Queue, Sighting
 from .fetch import (
     build_url,
     close_and_unlink,
     fetch_sync,
     fileid_upload_time,
-    is_nt_ids,
     nt_ids_of_url,
     redact,
     rkey_of_1407_url,
@@ -51,12 +48,11 @@ __version__ = "0.1.0"
 log = logging.getLogger(__name__)
 
 
-# Failure-text markers emitted by the QQ slave (after applying the
-# provided 1-line patch that always includes the URL).
+# Failure-text markers emitted by the QQ slave.
 _FAIL_MARKERS = (
-    "[Image download failed",    # catches the patched form
+    "[Image download failed",
 )
-# The whole failure text, with the image link on the line below it.
+# The whole failure text. Older slaves show the image link on the line below it.
 _FAIL_TEXT = re.compile(r"\[Image download failed[^\]\n]*\](?:\nhttps?://\S+)?")
 
 
@@ -66,8 +62,6 @@ _FILL_MARK = "qqimg_fill"
 # Set in vendor_specific by the QQ slave on a picture that QQ marks as a
 # sticker, failed or not; ETM sends an image with it as a sticker.
 _STICKER_MARK = "blueset.telegram.qq_sticker"
-
-_PAST_FILL_KINDS = ("placeholder", "text")
 
 
 class QQImageFallbackMiddleware(Middleware):
@@ -287,11 +281,6 @@ class QQImageFallbackMiddleware(Middleware):
         if not self.cfg.refresh_api_enabled or self._should_stop():
             return
 
-        try:
-            import_token = self.cfg.import_token()
-        except Exception:
-            log.exception("cannot read import token; imports refused")
-            import_token = ""
         middleware = self
 
         class RefreshHandler(BaseHTTPRequestHandler):
@@ -299,17 +288,7 @@ class QQImageFallbackMiddleware(Middleware):
                 self._handle_refresh()
 
             def do_POST(self) -> None:
-                path = urlparse(self.path).path
-                if path == "/identifiers":
-                    self._handle_import(
-                        _parse_sightings, middleware.import_sightings
-                    )
-                elif path == "/past-fills":
-                    self._handle_import(
-                        _parse_past_fills, middleware.import_past_fills
-                    )
-                else:
-                    self._handle_refresh()
+                self._handle_refresh()
 
             def log_message(self, fmt: str, *args) -> None:
                 log.debug("refresh api: " + fmt, *args)
@@ -332,36 +311,6 @@ class QQImageFallbackMiddleware(Middleware):
                 status = "accepted" if accepted else "already_running"
                 scope = "ids" if hashes is not None else "all"
                 self._write_json(202, {"ok": True, "status": status, "scope": scope})
-
-            def _handle_import(self, parse, store) -> None:
-                if not _import_authorized(self.headers, import_token):
-                    self._write_json(403, {"ok": False, "error": "forbidden"})
-                    return
-                try:
-                    length = int(self.headers.get("Content-Length", "0") or "0")
-                except ValueError:
-                    length = 0
-                if length <= 0 or length > _MAX_IMPORT_BYTES:
-                    self._write_json(400, {"ok": False, "error": "invalid_content_length"})
-                    return
-                try:
-                    payload = json.loads(self.rfile.read(length).decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    self._write_json(400, {"ok": False, "error": "invalid_json"})
-                    return
-                items, error = parse(payload)
-                if error is not None or items is None:
-                    self._write_json(400, {"ok": False, "error": error})
-                    return
-                try:
-                    inserted = store(items)
-                except Exception:
-                    log.exception("import failed")
-                    self._write_json(500, {"ok": False, "error": "import_failed"})
-                    return
-                self._write_json(
-                    200, {"ok": True, "received": len(items), "inserted": inserted}
-                )
 
             def _refresh_hashes_from_body(
                 self,
@@ -546,18 +495,6 @@ class QQImageFallbackMiddleware(Middleware):
         except Exception:
             log.exception("recording image identifiers failed; passing message on")
 
-    def import_sightings(self, sightings: list[Sighting]) -> int:
-        """Store sightings from outside (local API) with the same insert
-        as live ones. Returns how many were new."""
-        return self.queue.add_sightings(sightings)
-
-    def import_past_fills(self, fills: list[PastFill]) -> int:
-        """Queue past fills (from the local API) like any pending row; the
-        worker delivers them. Returns how many were new."""
-        if not self._started:
-            self._lazy_start()
-        return self.queue.add_past_fills(fills)
-
     # --- failure path ---------------------------------------------------
 
     def _handle_failure(
@@ -679,8 +616,7 @@ class QQImageFallbackMiddleware(Middleware):
                 edit.edit = True
                 edit.edit_media = True
 
-            with _given_name_shown(row, author):
-                coordinator.send_message(edit)
+            coordinator.send_message(edit)
             log.info(
                 "delivered %s hash=%s msg=%s chat=%s",
                 "reply" if row.kind == "text" else "edit",
@@ -740,105 +676,8 @@ def _extract_url_from_text(text: str) -> Optional[str]:
     return m.group(0) if m else None
 
 
-def _import_authorized(headers, token: str) -> bool:
-    """Imports can post into real chats, so unlike /refresh they are
-    refused while no import token is configured."""
-    sent = headers.get("Authorization", "").encode()
-    return bool(token) and hmac.compare_digest(sent, f"Bearer {token}".encode())
-
-
 def _is_hash_id(value: str) -> bool:
     return len(value) == 32 and all(c in "0123456789abcdef" for c in value)
-
-
-_MAX_IMPORT_ROWS = 10000
-_MAX_IMPORT_BYTES = 8 * 1024 * 1024
-
-
-def _parse_sightings(payload) -> tuple[Optional[list[Sighting]], Optional[str]]:
-    """Validate an import body: {"rows": [...]} or a bare list. A row needs
-    md5; appid, fileid (no rkey), fileid_time (unix seconds, derived from
-    fileid when absent), chat_module_id, chat_uid, msg_uid and seen_at
-    (unix seconds) are optional."""
-    rows = payload.get("rows") if isinstance(payload, dict) else payload
-    if not isinstance(rows, list):
-        return None, "rows_must_be_array"
-    if len(rows) > _MAX_IMPORT_ROWS:
-        return None, "too_many_rows"
-    sightings: list[Sighting] = []
-    for n, row in enumerate(rows):
-        error = f"invalid_row_{n}"
-        if not isinstance(row, dict):
-            return None, error
-        md5 = row.get("md5")
-        if not isinstance(md5, str) or not _is_hash_id(md5.lower()):
-            return None, error
-        strings = {}
-        for key in ("appid", "fileid", "chat_module_id", "chat_uid", "msg_uid"):
-            value = row.get(key, "")
-            if value is None:
-                value = ""
-            if not isinstance(value, str):
-                return None, error
-            strings[key] = value
-        if (strings["appid"] or strings["fileid"]) and not is_nt_ids(
-            strings["appid"], strings["fileid"]
-        ):
-            return None, error
-        fileid_time = row.get("fileid_time")
-        if fileid_time is None and strings["fileid"]:
-            fileid_time = fileid_upload_time(strings["fileid"])
-        seen_at = row.get("seen_at", 0.0)
-        if (
-            isinstance(fileid_time, bool)
-            or not (fileid_time is None or isinstance(fileid_time, int))
-            or isinstance(seen_at, bool)
-            or not isinstance(seen_at, (int, float))
-        ):
-            return None, error
-        sightings.append(Sighting(
-            md5=md5.lower(), fileid_time=fileid_time, seen_at=float(seen_at), **strings
-        ))
-    return sightings, None
-
-
-def _parse_past_fills(payload) -> tuple[Optional[list[PastFill]], Optional[str]]:
-    """Validate an import body: {"rows": [...]} or a bare list. A row needs
-    md5, chat_module_id, chat_uid, msg_uid and kind (placeholder|text);
-    author_uid is optional, and so is author_name next to it. For a shop
-    sticker, md5 is the sticker's id and url its address."""
-    rows = payload.get("rows") if isinstance(payload, dict) else payload
-    if not isinstance(rows, list):
-        return None, "rows_must_be_array"
-    if len(rows) > _MAX_IMPORT_ROWS:
-        return None, "too_many_rows"
-    fills: list[PastFill] = []
-    for n, row in enumerate(rows):
-        error = f"invalid_row_{n}"
-        if not isinstance(row, dict):
-            return None, error
-        md5 = row.get("md5")
-        if not isinstance(md5, str) or not _is_hash_id(md5.lower()):
-            return None, error
-        strings = {}
-        for key in ("chat_module_id", "chat_uid", "msg_uid"):
-            value = row.get(key)
-            if not isinstance(value, str) or not value:
-                return None, error
-            strings[key] = value
-        author_uid, author_name, url = (row.get(k) for k in ("author_uid", "author_name", "url"))
-        if (
-            row.get("kind") not in _PAST_FILL_KINDS
-            or not all(v is None or isinstance(v, str) for v in (author_uid, author_name, url))
-            or (author_name and not author_uid)
-            or (url and shop_sticker_id(url) != md5.lower())
-        ):
-            return None, error
-        fills.append(PastFill(
-            md5=md5.lower(), kind=row["kind"], author_uid=author_uid or None,
-            author_name=author_name or None, url=url, **strings,
-        ))
-    return fills, None
 
 
 def _attach_image(message: Message, file, filename_stem: str = "qqfallback") -> None:
@@ -882,55 +721,24 @@ def _author_info(author) -> tuple[Optional[str], Optional[str], Optional[str], s
     )
 
 
-def _without_author_key(value: str, row: PendingRow) -> str:
-    """The uid inside a stored author key ("<module> <uid> <chat uid>", or
-    one wrapped in another), which is never a name to show; any other value
-    as it is."""
-    prefix, suffix = f"{row.chat_module_id} ", f" {row.chat_uid}"
-    while value.startswith(prefix) and value.endswith(suffix):
-        value = value[len(prefix):-len(suffix)]
-    return value
-
-
 def _resolve_author(chat, row: PendingRow):
     if row.author_uid:
-        uid = _without_author_key(row.author_uid, row)
-        if row.author_kind == "named":
-            return chat.add_member(name=_without_author_key(row.author_name, row), uid=uid)
         try:
-            return chat.get_member(uid)
+            return chat.get_member(row.author_uid)
         except KeyError:
             pass
 
-        name = row.author_name or uid
+        name = row.author_name or row.author_uid
         alias = row.author_alias or None
         if row.author_kind == "self":
             if getattr(chat, "self", None) is not None:
                 return chat.self
             return chat.add_self()
         if row.author_kind == "system":
-            return chat.add_system_member(name=name, alias=alias, uid=uid)
-        return chat.add_member(name=name, alias=alias, uid=uid)
+            return chat.add_system_member(name=name, alias=alias, uid=row.author_uid)
+        return chat.add_member(name=name, alias=alias, uid=row.author_uid)
 
     return _best_effort_author(chat)
-
-
-@contextmanager
-def _given_name_shown(row: PendingRow, author):
-    """ETM keeps one member per uid and shows the first name it saw for it.
-    Take that member out of its list while a fill with a given name is sent:
-    the fill shows the given name, the sender's other messages keep theirs."""
-    manager = row.author_kind == "named" and getattr(coordinator.master, "chat_manager", None)
-    chat = manager and manager.get_chat(row.chat_module_id, row.chat_uid)
-    if not chat:
-        yield
-        return
-    known = [m for m in chat.members if m.uid == author.uid]
-    chat.members = [m for m in chat.members if m.uid != author.uid]
-    try:
-        yield
-    finally:
-        chat.members = [m for m in chat.members if m.uid != author.uid] + known
 
 
 def _best_effort_author(chat):

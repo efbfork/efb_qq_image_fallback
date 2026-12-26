@@ -1,8 +1,4 @@
-"""Fetch fallback URL. Returns a temp file on HTTP 200, None otherwise.
-
-Sync and async variants — sync is used by the worker thread, async by the
-optional arrival-time fetch from the middleware's process_message.
-"""
+"""Fetch fallback URL. Returns a temp file on HTTP 200, None otherwise."""
 from __future__ import annotations
 
 import base64
@@ -212,48 +208,6 @@ def fetch_sync(
                 return _store_stream(resp, max_bytes, raise_on_max_bytes)
     except ResponseTooLarge:
         raise
-    except httpx.HTTPError as e:
-        log.info("fallback fetch error for %s: %s", redact(url), redact(e))
-        return None
-    except Exception as e:
-        log.warning("fallback unexpected error for %s: %s", redact(url), redact(e))
-        return None
-
-
-async def _store_stream_async(
-    resp: httpx.Response, max_bytes: int
-) -> Optional[IO]:
-    tmp = tempfile.NamedTemporaryFile(prefix="qqimg-fb-", delete=False)
-    total = 0
-    try:
-        async for chunk in resp.aiter_bytes():
-            total += len(chunk)
-            if max_bytes > 0 and total > max_bytes:
-                close_and_unlink(tmp)
-                return None
-            tmp.write(chunk)
-        if total == 0:
-            close_and_unlink(tmp)
-            return None
-        tmp.seek(0)
-        return tmp
-    except Exception:
-        close_and_unlink(tmp)
-        raise
-
-
-async def fetch_async(
-    url: str, timeout: float, max_bytes: int = 0, headers: Optional[dict] = None,
-) -> Optional[IO]:
-    try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as c:
-            async with c.stream("GET", url, headers=headers or {}) as resp:
-                if resp.status_code == 404:
-                    return None
-                if resp.status_code != 200:
-                    log.info("fallback HTTP %d for %s", resp.status_code, redact(url))
-                    return None
-                return await _store_stream_async(resp, max_bytes)
     except httpx.HTTPError as e:
         log.info("fallback fetch error for %s: %s", redact(url), redact(e))
         return None

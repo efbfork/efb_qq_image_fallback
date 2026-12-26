@@ -45,7 +45,6 @@ except ImportError:
     httpx_stub = types.ModuleType("httpx")
     httpx_stub.HTTPError = Exception
     httpx_stub.Client = object
-    httpx_stub.AsyncClient = object
     httpx_stub.Response = object
     sys.modules["httpx"] = httpx_stub
 
@@ -142,7 +141,7 @@ class ConfigTests(unittest.TestCase):
 
         self.assertEqual(_worker_temp_budget(cfg), DEFAULT_WORKER_TEMP_BUDGET_BYTES)
 
-    def test_config_with_the_removed_edit_limits_still_loads(self) -> None:
+    def test_config_with_removed_settings_still_loads(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "config.yaml"
             path.write_text(
@@ -152,6 +151,8 @@ class ConfigTests(unittest.TestCase):
                     "edit_rate_window_seconds: 30.0",
                     "edit_per_chat_rate_limit: 1",
                     "edit_per_chat_rate_window_seconds: 45.0",
+                    "master_module_id: ''",
+                    "import_token_file: ~/.config/qqimg-import.token",
                     "worker_temp_budget_bytes: 1048576",
                 ]),
                 encoding="utf-8",
