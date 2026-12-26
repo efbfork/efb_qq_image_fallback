@@ -1,18 +1,16 @@
 import base64
 import json
 import os
-import tempfile
 import unittest
 import urllib.error
 import urllib.request
-from pathlib import Path
 from unittest.mock import patch
 
+from efb_qq_image_fallback.db import PendingRow, Sighting, database
 from test_middleware_lifecycle import middleware_module
 from test_upload_and_fill import message
 
 Config = middleware_module.Config
-Queue = middleware_module.Queue
 MsgType = middleware_module.MsgType
 QQImageFallbackMiddleware = middleware_module.QQImageFallbackMiddleware
 
@@ -47,10 +45,6 @@ LEGACY_ROW = (MD5, "", "", None, "milkice.qq", "group_1", "group_1_100")
 
 class IdentifierTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.queue = Queue(Path(self.tmp.name) / "queue.sqlite")
-        self.addCleanup(self.queue.close)
         cfg = Config(
             server_base_url="https://img.example.com/img",
             sync_attempt_on_arrival=False,
@@ -59,22 +53,18 @@ class IdentifierTests(unittest.TestCase):
         )
         with (
             patch.object(Config, "load", return_value=cfg),
-            patch.object(middleware_module, "Queue", return_value=self.queue),
             patch.dict(os.environ, {"QQIMG_IMPORT_TOKEN": "s3cret"}),
         ):
             self.mw = QQImageFallbackMiddleware()
+        self.queue = self.mw.queue
         self.mw._started = True
         self.addCleanup(self.mw._stop_refresh_api)
 
     def rows(self):
-        return self.queue._con.execute(
-            "SELECT md5, appid, fileid, fileid_time, chat_module_id, chat_uid, msg_uid"
-            " FROM image_sighting ORDER BY id"
-        ).fetchall()
+        return [row[:-1] for row in Sighting.select().tuples()]  # all but the time
 
     def assert_no_rkey_stored(self):
-        stored = self.queue._con.execute("SELECT * FROM image_sighting").fetchall()
-        self.assertNotIn("SECRETRKEY", json.dumps(stored))
+        self.assertNotIn("SECRETRKEY", json.dumps(list(Sighting.select().tuples())))
 
     def good(self, url):
         msg = message(MsgType.Image, filename=f"{MD5}.image.png")
@@ -114,7 +104,7 @@ class IdentifierTests(unittest.TestCase):
             ("[Image download failed]", {"qq_image_url": LEGACY_URL}),
         ):
             with self.subTest(text=text):
-                self.queue._con.execute("DELETE FROM pending")
+                PendingRow.delete().execute()
                 msg = message(MsgType.Text, text)
                 msg.vendor_specific = vendor_specific
                 self.mw.process_message(msg)
@@ -122,7 +112,7 @@ class IdentifierTests(unittest.TestCase):
                 self.assertEqual([row.hash for row in self.queue.all_pending()], [MD5])
 
     def test_write_error_does_not_stop_message(self):
-        self.queue.add_sightings = lambda _: 1 / 0
+        database.drop_tables([Sighting])
         msg = self.good(NT_URL)
 
         with self.assertLogs(middleware_module.log, "ERROR") as logs:

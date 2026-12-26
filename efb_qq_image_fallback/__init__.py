@@ -27,10 +27,10 @@ from urllib.parse import parse_qs, urlparse
 from ehforwarderbot import Message, MsgType, Status, coordinator
 from ehforwarderbot.middleware import Middleware
 from ehforwarderbot.types import InstanceID, ModuleID
-from ehforwarderbot.utils import get_config_path, get_data_path
+from ehforwarderbot.utils import get_config_path
 
 from .config import Config
-from .db import PastFill, PendingRow, Queue, Sighting
+from .db import PendingRow, Queue
 from .fetch import (
     build_url,
     close_and_unlink,
@@ -82,8 +82,7 @@ class QQImageFallbackMiddleware(Middleware):
         cfg_path = get_config_path(self.middleware_id)
         self.cfg = Config.load(cfg_path)
 
-        db_path = get_data_path(self.middleware_id) / "queue.sqlite"
-        self.queue = Queue(db_path)
+        self.queue = Queue()
 
         self.worker: Optional[RetryWorker] = None
         self.uploader: Uploader | None = None
@@ -91,7 +90,6 @@ class QQImageFallbackMiddleware(Middleware):
         self._start_lock = threading.Lock()
         self._stop_lock = threading.Lock()
         self._stopping = threading.Event()
-        self._queue_closed = False
         self._refresh_server: Optional[ThreadingHTTPServer] = None
         self._refresh_server_thread: Optional[threading.Thread] = None
         self._shutdown_watcher_thread: Optional[threading.Thread] = None
@@ -237,20 +235,6 @@ class QQImageFallbackMiddleware(Middleware):
             _join_thread(worker, timeout=5)
             _join_thread(uploader, timeout=5)
             _join_thread(manual_refresh_thread, timeout=5)
-
-            if _threads_stopped(worker, manual_refresh_thread):
-                self._close_queue()
-            else:
-                log.warning(
-                    "qq image fallback shutdown timed out; "
-                    "leaving queue open until process exit"
-                )
-
-    def _close_queue(self) -> None:
-        if self._queue_closed:
-            return
-        self.queue.close()
-        self._queue_closed = True
 
     def _should_stop(self) -> bool:
         if self._stopping.is_set():
@@ -533,25 +517,24 @@ class QQImageFallbackMiddleware(Middleware):
         Errors are logged; the message goes on regardless."""
         try:
             appid, fileid = (nt_ids_of_url(url) if url else None) or ("", "")
-            self.queue.add_sightings([Sighting(
-                md5=hash_,
-                appid=appid,
-                fileid=fileid,
-                fileid_time=fileid_upload_time(fileid) if fileid else None,
-                chat_module_id=str(getattr(message.chat, "module_id", "") or ""),
-                chat_uid=str(message.chat.uid),
-                msg_uid=str(message.uid),
-                seen_at=time.time(),
-            )])
+            self.queue.add_sightings([{
+                "md5": hash_,
+                "appid": appid,
+                "fileid": fileid,
+                "fileid_time": fileid_upload_time(fileid) if fileid else None,
+                "chat_module_id": str(getattr(message.chat, "module_id", "") or ""),
+                "chat_uid": str(message.chat.uid),
+                "msg_uid": str(message.uid),
+            }])
         except Exception:
             log.exception("recording image identifiers failed; passing message on")
 
-    def import_sightings(self, sightings: list[Sighting]) -> int:
+    def import_sightings(self, sightings: list[dict]) -> int:
         """Store sightings from outside (local API) with the same insert
         as live ones. Returns how many were new."""
         return self.queue.add_sightings(sightings)
 
-    def import_past_fills(self, fills: list[PastFill]) -> int:
+    def import_past_fills(self, fills: list[dict]) -> int:
         """Queue past fills (from the local API) like any pending row; the
         worker delivers them. Returns how many were new."""
         if not self._started:
@@ -606,21 +589,21 @@ class QQImageFallbackMiddleware(Middleware):
 
         import time as _t
         chat_module_id = getattr(message.chat, "module_id", "") or ""
-        inserted = self.queue.enqueue(
-            hash_=hash_,
-            msg_uid=str(message.uid),
-            chat_module_id=str(chat_module_id),
-            chat_uid=str(message.chat.uid),
-            message_text=original_text,
-            author_uid=author_uid,
-            author_name=author_name,
-            author_alias=author_alias,
-            author_kind=author_kind,
-            original_url=original_url,
-            first_try_at=_t.time() + delay,
-            kind="placeholder" if shop else "text",
-            sticker=(getattr(message, "vendor_specific", None) or {}).get(_STICKER_MARK) is True,
-        )
+        inserted = self.queue.enqueue({
+            "hash": hash_,
+            "msg_uid": str(message.uid),
+            "chat_module_id": str(chat_module_id),
+            "chat_uid": str(message.chat.uid),
+            "message_text": original_text,
+            "author_uid": author_uid,
+            "author_name": author_name,
+            "author_alias": author_alias,
+            "author_kind": author_kind,
+            "original_url": original_url,
+            "next_try_at": _t.time() + delay,
+            "kind": "placeholder" if shop else "text",
+            "sticker": (getattr(message, "vendor_specific", None) or {}).get(_STICKER_MARK) is True,
+        })
         if inserted:
             log.debug(
                 "enqueued hash=%s msg=%s chat=%s first_try=+%ds",
@@ -726,14 +709,6 @@ def _join_thread(thread: Optional[threading.Thread], timeout: float) -> None:
         thread.join(timeout=timeout)
 
 
-def _threads_stopped(*threads: Optional[threading.Thread]) -> bool:
-    current = threading.current_thread()
-    return all(
-        thread is None or (thread is not current and not thread.is_alive())
-        for thread in threads
-    )
-
-
 def _extract_url_from_text(text: str) -> Optional[str]:
     import re
     m = re.search(r"https?://\S+", text or "")
@@ -755,7 +730,7 @@ _MAX_IMPORT_ROWS = 10000
 _MAX_IMPORT_BYTES = 8 * 1024 * 1024
 
 
-def _parse_sightings(payload) -> tuple[Optional[list[Sighting]], Optional[str]]:
+def _parse_sightings(payload) -> tuple[Optional[list[dict]], Optional[str]]:
     """Validate an import body: {"rows": [...]} or a bare list. A row needs
     md5; appid, fileid (no rkey), fileid_time (unix seconds, derived from
     fileid when absent), chat_module_id, chat_uid, msg_uid and seen_at
@@ -765,7 +740,7 @@ def _parse_sightings(payload) -> tuple[Optional[list[Sighting]], Optional[str]]:
         return None, "rows_must_be_array"
     if len(rows) > _MAX_IMPORT_ROWS:
         return None, "too_many_rows"
-    sightings: list[Sighting] = []
+    sightings: list[dict] = []
     for n, row in enumerate(rows):
         error = f"invalid_row_{n}"
         if not isinstance(row, dict):
@@ -796,13 +771,13 @@ def _parse_sightings(payload) -> tuple[Optional[list[Sighting]], Optional[str]]:
             or not isinstance(seen_at, (int, float))
         ):
             return None, error
-        sightings.append(Sighting(
-            md5=md5.lower(), fileid_time=fileid_time, seen_at=float(seen_at), **strings
-        ))
+        sightings.append({
+            **strings, "md5": md5.lower(), "fileid_time": fileid_time, "seen_at": float(seen_at) or time.time()
+        })
     return sightings, None
 
 
-def _parse_past_fills(payload) -> tuple[Optional[list[PastFill]], Optional[str]]:
+def _parse_past_fills(payload) -> tuple[Optional[list[dict]], Optional[str]]:
     """Validate an import body: {"rows": [...]} or a bare list. A row needs
     md5, chat_module_id, chat_uid, msg_uid and kind (placeholder|text);
     author_uid is optional, and so is author_name next to it. For a shop
@@ -812,7 +787,7 @@ def _parse_past_fills(payload) -> tuple[Optional[list[PastFill]], Optional[str]]
         return None, "rows_must_be_array"
     if len(rows) > _MAX_IMPORT_ROWS:
         return None, "too_many_rows"
-    fills: list[PastFill] = []
+    fills: list[dict] = []
     for n, row in enumerate(rows):
         error = f"invalid_row_{n}"
         if not isinstance(row, dict):
@@ -834,10 +809,11 @@ def _parse_past_fills(payload) -> tuple[Optional[list[PastFill]], Optional[str]]
             or (url and shop_sticker_id(url) != md5.lower())
         ):
             return None, error
-        fills.append(PastFill(
-            md5=md5.lower(), kind=row["kind"], author_uid=author_uid or None,
-            author_name=author_name or None, url=url, **strings,
-        ))
+        fills.append({
+            **strings, "hash": md5.lower(), "kind": row["kind"], "author_uid": author_uid or None,
+            "author_name": author_name or None, "author_kind": "named" if author_name else "member",
+            "original_url": url,
+        })
     return fills, None
 
 

@@ -48,8 +48,7 @@ class NTFillTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.queue = Queue(Path(self.tmp.name) / "queue.sqlite")
-        self.addCleanup(self.queue.close)
+        self.queue = Queue()
         cfg = Config(
             server_base_url="https://img.example.com/img",
             request_headers={"Authorization": "secret"},
@@ -64,12 +63,11 @@ class NTFillTests(unittest.TestCase):
         self.qq_content = IMAGE
 
     def enqueue(self, text=FAILURE_TEXT, msg_uid="group_1_100"):
-        self.queue.enqueue(
-            hash_=IMAGE_MD5, msg_uid=msg_uid, chat_module_id="milkice.qq",
-            chat_uid="group_1", message_text=text, author_uid="alice",
-            author_name="Alice", author_alias=None, author_kind="member",
-            original_url=None, first_try_at=0, kind="text",
-        )
+        self.queue.enqueue({
+            "hash": IMAGE_MD5, "msg_uid": msg_uid, "chat_module_id": "milkice.qq",
+            "chat_uid": "group_1", "message_text": text, "author_uid": "alice",
+            "author_name": "Alice", "next_try_at": 0, "kind": "text",
+        })
 
     def fake_fetch(self, url, **kwargs):
         self.requests.append((url, kwargs.get("headers")))
@@ -162,10 +160,7 @@ class NTFillTests(unittest.TestCase):
     def test_good_1407_image_provides_the_rkey(self):
         cfg = Config(server_base_url="https://img.example.com/img",
                      sync_attempt_on_arrival=False)
-        with (
-            patch.object(Config, "load", return_value=cfg),
-            patch.object(middleware_module, "Queue", return_value=self.queue),
-        ):
+        with patch.object(Config, "load", return_value=cfg):
             mw = QQImageFallbackMiddleware()
         mw._started = True
         mw.worker = self.worker

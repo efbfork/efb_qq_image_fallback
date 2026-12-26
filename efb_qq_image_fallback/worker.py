@@ -1,7 +1,7 @@
 """Background retry worker.
 
 Runs in its own thread with its own blocking HTTP client (httpx.Client
-via fetch_sync). Polls the SQLite queue, fetches fallback URLs, and
+via fetch_sync). Polls the queue, fetches fallback URLs, and
 emits edit messages via coordinator.send_message.
 """
 from __future__ import annotations

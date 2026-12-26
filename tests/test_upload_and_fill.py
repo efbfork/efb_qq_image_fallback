@@ -1,7 +1,6 @@
 import functools
 import hashlib
 import os
-import sqlite3
 import sys
 import tempfile
 import threading
@@ -13,15 +12,15 @@ from pathlib import Path
 from typing import ClassVar
 from unittest.mock import patch
 
+from efb_qq_image_fallback.db import PendingRow, database
+from peewee import OperationalError
 from test_middleware_lifecycle import middleware_module
 
 Config = middleware_module.Config
 Queue = middleware_module.Queue
 MsgType = middleware_module.MsgType
 QQImageFallbackMiddleware = middleware_module.QQImageFallbackMiddleware
-PastFill = middleware_module.PastFill
 RetryWorker = middleware_module.RetryWorker
-Sighting = middleware_module.Sighting
 Uploader = middleware_module.Uploader
 fetch_module = sys.modules["efb_qq_image_fallback.fetch"]
 worker_module = sys.modules["efb_qq_image_fallback.worker"]
@@ -35,7 +34,6 @@ FAILURE_WITH_LINK = (
 STICKER_MARK = "blueset.telegram.qq_sticker"  # as the QQ slave sets it and ETM reads it
 SHOP_ID = "c47badad66f4e29d83d058e2b816f3a8"
 SHOP_URL = f"https://gxh.vip.qq.com/club/item/parcel/item/c4/{SHOP_ID}/raw300.gif"
-REAL_HTTPX = hasattr(sys.modules["httpx"], "__version__")  # not the test stub
 
 
 class FakeChat:
@@ -87,17 +85,14 @@ class MiddlewareFillTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
-        self.queue = Queue(self.dir / "queue.sqlite")
         cfg = Config(
             server_base_url="https://img.example.com/img",
             sync_attempt_on_arrival=False,
             fill_quiet_seconds=0,
         )
-        with (
-            patch.object(Config, "load", return_value=cfg),
-            patch.object(middleware_module, "Queue", return_value=self.queue),
-        ):
+        with patch.object(Config, "load", return_value=cfg):
             self.mw = QQImageFallbackMiddleware()
+        self.queue = self.mw.queue
         # Threads are not started; the test drives the worker directly.
         self.mw._started = True
         self.mw.worker = RetryWorker(cfg, self.queue, self.mw._deliver_edit)
@@ -114,7 +109,6 @@ class MiddlewareFillTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def tearDown(self):
-        self.queue.close()
         self.tmp.cleanup()
 
     def image_file(self):
@@ -285,85 +279,36 @@ class MiddlewareFillTests(unittest.TestCase):
                     self.assertEqual(fill.target.uid, "group_1_100")
                     self.assertEqual(fill.vendor_specific.get(STICKER_MARK, False), marked)
 
-    def test_row_queued_before_the_sticker_column_is_filled_unmarked(self):
-        self.mw.process_message(
-            message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image")
-        )
-        self.queue._con.execute("ALTER TABLE pending DROP COLUMN sticker")
-        self.queue.close()
-
-        upgraded = Queue(self.queue.path)
-        self.addCleanup(upgraded.close)
-        [row] = upgraded.all_pending()
-        with open(self.image_file(), "rb") as f:
-            self.assertTrue(self.mw._deliver_edit(row, f))
-
-        self.assertNotIn(STICKER_MARK, self.sent[0].vendor_specific)
-
-    def test_a_reader_holds_up_no_write_to_a_queue_of_an_older_version(self):
-        self.mw.process_message(
-            message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image")
-        )
-        self.queue._con.execute("PRAGMA journal_mode=DELETE")
-        self.queue.close()
-        self.queue = Queue(self.queue.path)
-        [row] = self.queue.all_pending()
-        reader = sqlite3.connect(self.queue.path, isolation_level=None)
-        self.addCleanup(reader.close)
-        reader.execute("BEGIN")
-        uids = "SELECT msg_uid FROM pending ORDER BY id"
-        self.assertEqual(reader.execute(uids).fetchall(), [("group_1_100",)])
-
-        self.queue.defer(row.id, 1.0)
-        self.queue.reschedule(row.id, 1, 2.0)
-        self.queue.remove(row.id)
-        self.queue.add_sightings([Sighting(IMAGE_MD5)])
-        self.queue.add_past_fills([PastFill(IMAGE_MD5, "milkice.qq", "group_1", "past", "text")])
-        self.mw.queue = self.queue
-        self.mw.process_message(
-            message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image", uid="new")
-        )
-
-        reader.execute("COMMIT")
-        self.assertEqual(reader.execute(uids).fetchall(), [("past",), ("new",)])
-
-    def test_start_goes_on_while_a_queue_of_an_older_version_is_read(self):
-        self.mw.process_message(
-            message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image")
-        )
-        self.queue._con.execute("PRAGMA journal_mode=DELETE")
-        self.queue.close()
-        reader = sqlite3.connect(self.queue.path)
-        self.addCleanup(reader.close)
-        reader.execute("BEGIN")
-        reader.execute("SELECT * FROM pending").fetchall()
-        no_wait = functools.partial(sqlite3.connect, timeout=0)
-
-        with patch.object(sqlite3, "connect", no_wait), self.assertLogs("efb_qq_image_fallback.db", "WARNING"):
-            self.queue = Queue(self.queue.path)
-
-        # The removal after a delivery cannot be committed, but the picture is not sent again.
-        [row] = self.queue.all_pending()
-        with self.assertRaises(sqlite3.OperationalError):
-            self.queue.remove(row.id)
-        self.assertEqual(self.queue.all_pending(), [])
-
     def test_failure_text_goes_on_when_it_cannot_be_queued(self):
-        writer = sqlite3.connect(self.queue.path)
-        self.addCleanup(writer.close)
-        writer.execute("BEGIN IMMEDIATE")
-        writer.execute("INSERT INTO image_sighting (md5, seen_at) VALUES ('other', 1)")
-        self.queue._con.execute("PRAGMA busy_timeout=0")
+        database.drop_tables([PendingRow])
         msg = message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image")
 
         with self.assertLogs("efb_qq_image_fallback.db", "ERROR"):
             self.assertIs(self.mw.process_message(msg), msg)
 
-        # Also after a read in between, the next write works once the other program is done.
-        self.assertEqual(self.queue.count(), 0)
-        writer.commit()
+        database.create_tables([PendingRow])
         self.mw.process_message(msg)
         self.assertEqual(self.queue.count(), 1)
+
+    def test_picture_is_sent_once_when_its_row_cannot_be_removed(self):
+        def failure(uid):
+            text = "[Image download failed]"
+            return message(MsgType.Text, text, filename=f"{IMAGE_MD5}.image", uid=uid)
+
+        self.mw.process_message(failure("first"))
+        with patch.object(worker_module, "fetch_sync", backup_server_hit):
+            with (
+                patch.object(PendingRow, "delete", side_effect=OperationalError),
+                self.assertRaises(OperationalError),
+            ):
+                self.mw.worker.refresh_all_pending()
+            self.assertEqual(self.queue.count(), 1)
+
+            self.mw.process_message(failure("second"))
+            self.mw.worker.refresh_all_pending()
+
+        self.assertEqual([fill.target.uid for fill in self.sent], ["first", "second"])
+        self.assertEqual(self.queue.count(), 0)
 
     def test_failure_is_asked_at_qq_by_its_unshown_address(self):
         failure = message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image")
@@ -413,8 +358,7 @@ class MiddlewareFillTests(unittest.TestCase):
             self.mw.worker._tick()
             self.assertEqual(self.sent, [])
 
-            self.queue.close()  # restart
-            self.queue = self.mw.queue = self.mw.worker.queue = Queue(self.queue.path)
+            self.queue = self.mw.queue = self.mw.worker.queue = Queue()  # restart
             [row] = self.queue.all_pending()
             self.assertEqual(row.attempts, 1)
             self.assertAlmostEqual(
@@ -430,7 +374,6 @@ class MiddlewareFillTests(unittest.TestCase):
         self.assertTrue(edit.edit and edit.edit_media and edit.vendor_specific["qqimg_fill"])
         self.assertEqual(self.queue.count(), 0)
 
-    @unittest.skipUnless(REAL_HTTPX, "httpx not installed")
     def test_still_picture_fills_a_shop_sticker_only_if_qq_has_no_gif(self):
         httpx = fetch_module.httpx
         still_url = SHOP_URL.replace("raw300.gif", "300x300.png")
@@ -472,7 +415,6 @@ class MiddlewareFillTests(unittest.TestCase):
                 self.assertEqual(still_url in requests, filled_with == b"still")
                 self.assertEqual(self.queue.count(), 0)
 
-    @unittest.skipUnless(REAL_HTTPX, "httpx not installed")
     def test_qq_is_asked_as_a_browser_and_only_the_backup_server_with_the_login(self):
         httpx, browser = fetch_module.httpx, fetch_module.BROWSER_HEADERS
         self.mw.cfg.request_headers = {"Authorization": "secret"}
@@ -583,7 +525,6 @@ class FakeWebDAV(BaseHTTPRequestHandler):
         pass
 
 
-@unittest.skipUnless(REAL_HTTPX, "httpx not installed")
 class UploaderTests(unittest.TestCase):
     def setUp(self):
         FakeWebDAV.files = {}
