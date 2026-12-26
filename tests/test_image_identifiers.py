@@ -100,6 +100,27 @@ class IdentifierTests(unittest.TestCase):
         self.assertEqual(self.rows(), [NT_ROW])
         self.assert_no_rkey_stored()
 
+    def test_nt_failure_takes_ids_from_the_unshown_address(self):
+        msg = message(MsgType.Text, "[Image download failed]", filename=f"{MD5}.image")
+        msg.vendor_specific = {"qq_image_url": NT_URL}
+        self.mw.process_message(msg)
+
+        self.assertEqual(self.rows(), [NT_ROW])
+        self.assert_no_rkey_stored()
+
+    def test_failure_without_a_name_takes_the_md5_from_its_address(self):
+        for text, vendor_specific in (
+            (FAILURE + LEGACY_URL, {}),
+            ("[Image download failed]", {"qq_image_url": LEGACY_URL}),
+        ):
+            with self.subTest(text=text):
+                self.queue._con.execute("DELETE FROM pending")
+                msg = message(MsgType.Text, text)
+                msg.vendor_specific = vendor_specific
+                self.mw.process_message(msg)
+
+                self.assertEqual([row.hash for row in self.queue.all_pending()], [MD5])
+
     def test_legacy_failure_keeps_md5_only(self):
         msg = message(MsgType.Text, FAILURE + LEGACY_URL, filename=f"{MD5}.image")
         self.mw.process_message(msg)

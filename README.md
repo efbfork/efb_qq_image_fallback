@@ -9,8 +9,9 @@ every QQ image the bridge receives to that server.
 
 1. The QQ slave fails to download some image and emits a failure-text
    message. The image MD5 comes from the message filename
-   (`<md5>.image`, as the slave names QQ images) or, failing that, from a
-   URL in the text.
+   (`<md5>.image`, as the slave names QQ images) or, failing that, from the
+   image's URL, which the slave passes along unshown in
+   `vendor_specific["qq_image_url"]` (older versions: in the text).
 2. The middleware tries a synchronous GET against the fallback server
    (`{server_base}/{hash[:2]}/{hash[2:4]}/{hash}`).
 3. **Hit**: the failure message is rewritten in place into a real
@@ -78,8 +79,8 @@ pip install -e .
 Restart EFB.
 
 The slave must name failed images after their MD5 (`filename =
-"<md5>.image"`); otherwise only failure texts that contain a QQ URL with
-the hash can be recovered.
+"<md5>.image"`); otherwise only failures whose QQ URL contains the hash
+can be recovered.
 
 ## Configuration
 
@@ -251,15 +252,15 @@ sqlite3 ~/.ehforwarderbot/profiles/default/qqimg.fallback/queue.sqlite \
   an image, so the real image is a new message replying to the failure
   text. The master must support replies to slave messages (ETM does).
 - **Hash must be extractable**. The slave's `<md5>.image` filename is
-  used first; otherwise the hash is taken from the URL in the failure
-  text. gchatpic_new, offpic_new, and bare-hex URLs all work. NT-new URLs
+  used first; otherwise the hash is taken from the URL of the failed
+  image. gchatpic_new, offpic_new, and bare-hex URLs all work. NT-new URLs
   (`multimedia.nt.qq.com.cn`) don't embed the hash, so they can only be
   matched through the filename.
 - **NT images can be fetched from QQ itself**. When a good group image
   arrives, the slave passes its source URL along
   (`vendor_specific["qq_image_url"]`) and the middleware keeps its newest
   rkey. For about 50 minutes after that, each retry of a pending failure
-  whose text holds an NT URL of a group image also downloads that file from
+  that came with an NT URL of a group image also downloads that file from
   QQ with the fresh rkey, up to 3 URLs per hash. The appid inside the
   `fileid` tells whether it is one (1407), as the label in the URL can be
   wrong; a fileid without a readable appid goes by the label. The image is

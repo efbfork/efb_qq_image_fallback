@@ -323,6 +323,28 @@ class MiddlewareFillTests(unittest.TestCase):
         self.assertTrue(edit.edit and edit.edit_media)
         self.assertIsNone(getattr(edit, "target", None))
 
+    def test_failure_is_asked_at_qq_by_its_unshown_address(self):
+        failure = message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image")
+        failure.vendor_specific = {"qq_image_url": FAILURE_WITH_LINK.partition("\n")[2]}
+        requests = []
+
+        def fetch(url, **_):
+            requests.append(url)
+            return backup_server_hit() if "qq.com" in url else None
+
+        self.mw.worker.note_rkey("FRESH")
+        self.assertEqual(self.mw.process_message(failure).text, "[Image download failed]")
+        with patch.object(worker_module, "fetch_sync", fetch):
+            self.mw.worker.refresh_all_pending()
+
+        self.assertEqual(
+            requests[1:],
+            ["https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&rkey=FRESH"],
+        )
+        [reply] = self.sent
+        self.assertEqual((reply.target.uid, reply.target.text), ("group_1_100", failure.text))
+        self.assertEqual(self.queue.count(), 0)
+
     def failed_shop_sticker(self):
         failure = message(MsgType.Text, "[drink tea]", filename=SHOP_ID)
         failure.vendor_specific = {"qq_image_url": SHOP_URL}

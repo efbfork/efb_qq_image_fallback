@@ -333,7 +333,7 @@ class RetryWorker(threading.Thread):
             return None
         urls: list[str] = []
         for r in group:
-            url = nt_url_with_rkey(r.message_text, rkey)
+            url = nt_url_with_rkey(r.original_url or r.message_text, rkey)
             if url is not None and url not in urls:
                 urls.append(url)
         for url in urls[:_NT_TRIES_PER_HASH]:

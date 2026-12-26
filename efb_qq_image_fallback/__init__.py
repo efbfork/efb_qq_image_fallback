@@ -149,22 +149,24 @@ class QQImageFallbackMiddleware(Middleware):
         # and the name of a shop sticker that comes with its address.
         if message.type != MsgType.Text:
             return message
-        shop_url = (getattr(message, "vendor_specific", None) or {}).get("qq_image_url")
-        sticker_id = shop_sticker_id(shop_url)
+        url = (getattr(message, "vendor_specific", None) or {}).get("qq_image_url")
+        sticker_id = shop_sticker_id(url)
         if sticker_id:
-            return self._handle_failure(message, sticker_id, shop_url)
+            return self._handle_failure(message, sticker_id, url, shop=True)
         if not message.text or not any(m in message.text for m in _FAIL_MARKERS):
             return message
 
+        # Older slaves show the address in the text.
+        url = url or _extract_url_from_text(message.text)
         hash_ = extract_hash_from_filename(
             getattr(message, "filename", None)
-        ) or extract_hash_from_text(message.text)
+        ) or extract_hash_from_text(url or message.text)
         if not hash_:
             log.debug("failure text seen but no hash extractable: %r", redact(message.text))
             return message
 
-        self._record_sighting(message, hash_, _extract_url_from_text(message.text))
-        return self._handle_failure(message, hash_)
+        self._record_sighting(message, hash_, url)
+        return self._handle_failure(message, hash_, url)
 
     def process_status(self, status: Status) -> Optional[Status]:
         return status
@@ -558,20 +560,21 @@ class QQImageFallbackMiddleware(Middleware):
 
     # --- failure path ---------------------------------------------------
 
-    def _handle_failure(self, message: Message, hash_: str, shop_url: str | None = None) -> Message:
+    def _handle_failure(
+        self, message: Message, hash_: str, original_url: str | None, shop: bool = False
+    ) -> Message:
         """Try the fallback server once (if enabled); on a hit the failure
         text becomes the real image. On a miss the text stays as it is
         and the hash is queued, so the image can be sent as a reply later.
-        A shop sticker is only queued: the worker reads it from shop_url
+        A shop sticker is only queued: the worker reads it from original_url
         and edits it into the message.
         """
-        original_url = shop_url or _extract_url_from_text(message.text)
         original_text = message.text or ""
         author_uid, author_name, author_alias, author_kind = _author_info(
             message.author
         )
 
-        if self.cfg.sync_attempt_on_arrival and not shop_url:
+        if self.cfg.sync_attempt_on_arrival and not shop:
             # Synchronous attempt — bounded by sync_timeout. Happens in
             # whatever thread the slave is using; fine because httpx
             # Client releases the GIL during network I/O.
@@ -615,7 +618,7 @@ class QQImageFallbackMiddleware(Middleware):
             author_kind=author_kind,
             original_url=original_url,
             first_try_at=_t.time() + delay,
-            kind="placeholder" if shop_url else "text",
+            kind="placeholder" if shop else "text",
             sticker=(getattr(message, "vendor_specific", None) or {}).get(_STICKER_MARK) is True,
         )
         if inserted:
