@@ -117,7 +117,16 @@ class Queue:
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._con = sqlite3.connect(str(path), check_same_thread=False)
+        # IMMEDIATE: a write that another program holds up opens no transaction.
+        # Left open, the next read would tie it to the file as it is then, and
+        # SQLite would refuse every later write.
+        self._con = sqlite3.connect(str(path), check_same_thread=False, isolation_level="IMMEDIATE")
+        try:
+            # A program that reads the file no longer holds up writes to it.
+            self._con.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError:
+            # The file is still in the old mode and is being read right now.
+            log.warning("queue file not switched to WAL; the next start tries again", exc_info=True)
         self._con.executescript(SCHEMA)
         self._ensure_columns()
         self._con.commit()
@@ -170,7 +179,8 @@ class Queue:
         sticker: bool = False,
     ) -> bool:
         """Insert a pending entry. Returns True if inserted, False if it
-        was already present (same chat+msg). Idempotent by design.
+        was already present (same chat+msg) or could not be stored: the
+        message it belongs to goes on regardless. Idempotent by design.
         """
         now = time.time()
         with self._lock:
@@ -191,6 +201,9 @@ class Queue:
                 self._con.commit()
                 return True
             except sqlite3.IntegrityError:
+                return False
+            except sqlite3.Error:
+                log.exception("queueing hash=%s for a later fill failed", hash_)
                 return False
 
     def add_past_fills(self, fills: list[PastFill]) -> int:
