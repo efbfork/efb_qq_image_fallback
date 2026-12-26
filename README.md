@@ -134,23 +134,6 @@ refresh pass. Scheduled retries still remain as the fallback path.
 If `refresh_api_token` is set, pass it as `?token=...`,
 `X-Refresh-Token`, or `Authorization: Bearer ...`.
 
-`POST /identifiers` and `POST /past-fills` (below) put rows in the
-queue that can send images into real chats, so they are refused with a
-403 unless an import token is configured and sent as
-`Authorization: Bearer <token>`; `refresh_api_token` does not apply to
-them. The token is never put in `config.yaml`: `import_token_file`
-(mode 600) holds either the bare token or a line `QQIMG_IMPORT_TOKEN=...`;
-without it the `QQIMG_IMPORT_TOKEN` environment variable is used. It is
-read once at startup, so restart EFB after changing it.
-
-```bash
-(umask 077; openssl rand -hex 32 > ~/.config/qqimg-import.token)
-```
-
-```yaml
-import_token_file: "~/.config/qqimg-import.token"
-```
-
 ### Image identifiers
 
 Every QQ image the middleware sees, whether it arrived fine or as a
@@ -168,61 +151,11 @@ the row with `slave_origin_uid = 'milkice.qq <chat_uid>'` and
 Telegram holds. An image that was filled later has its own row with
 `slave_message_id = '<msg_uid>.fill'`.
 
-Rows from other sources enter through the running middleware (never by
-opening `queue.sqlite` from a second process). With the refresh API
-enabled:
+### When a late image is sent
 
-```bash
-curl -X POST "http://127.0.0.1:8765/identifiers" \
-  -H "Authorization: Bearer $(cat ~/.config/qqimg-import.token)" \
-  -H "Content-Type: application/json" \
-  -d '{"rows":[{"md5":"0123456789abcdef0123456789abcdef","appid":"1407","fileid":"EhS...","chat_module_id":"milkice.qq","chat_uid":"group_1","msg_uid":"group_1_100"}]}'
-```
-
-Only `md5` is required. `fileid_time` is read from the fileid when
-missing; `seen_at` defaults to now. A fileid that is not plain base64url
-(for example one with `&rkey=...` attached) is refused with a 400 that
-names the row. At most 10000 rows per request; the answer is
-`{"ok": true, "received": n, "inserted": m}`, and sending the same rows
-again inserts none. The import token is required (see above).
-
-### Past fills
-
-Failures from before the middleware ran can be filled in too. Rows
-enter through the running middleware (never by opening `queue.sqlite`
-from a second process) and become ordinary pending rows, delivered with
-the same retry schedule:
-
-```bash
-curl -X POST "http://127.0.0.1:8765/past-fills" \
-  -H "Authorization: Bearer $(cat ~/.config/qqimg-import.token)" \
-  -H "Content-Type: application/json" \
-  -d '{"rows":[{"md5":"0123456789abcdef0123456789abcdef","chat_module_id":"milkice.qq","chat_uid":"group_1","msg_uid":"group_1_100","kind":"placeholder","author_uid":"12345"}]}'
-```
-
-`md5`, `chat_module_id`, `chat_uid`, `msg_uid` and `kind` are required;
-`author_uid` is optional. `kind` is `placeholder` (an image message that
-is edited in place) or `text` (a failure text that gets the image as a
-reply). A message that already has a pending row is skipped, so sending
-the same rows again inserts none. At most 10000 rows per request; the
-answer is `{"ok": true, "received": n, "inserted": m}`. The import
-token is required, as for `/identifiers`.
-
-For a shop sticker that arrived as its name, use kind `placeholder`, put
-the sticker's id in `md5` and add `url`, its address on `gxh.vip.qq.com`
-(the one that contains the id; any other is refused with a 400).
-
-A row whose `author_uid` is given (the plain QQ number) can also carry
-`author_name`. The fill then shows exactly that name as its sender, for
-example `Card (Nick)`, even if the sender has left the group or changed
-their name since. Without it the fill shows the sender's current name in
-the group, or the QQ number if they have left. Leave it out for private
-chats and for your own messages.
-
-For imported and live rows alike, an image that is edited into its
-message is sent as soon as it is found. The middleware does not limit how
-fast these edits go out, because ETM already keeps to Telegram's limits
-for each bot and chat.
+An image that is edited into its message is sent as soon as it is found.
+The middleware does not limit how fast these edits go out, because ETM
+already keeps to Telegram's limits for each bot and chat.
 
 An image that is sent as a reply waits until its QQ chat has had no QQ
 message for `fill_quiet_seconds` (default 180; 0 turns the wait off). A

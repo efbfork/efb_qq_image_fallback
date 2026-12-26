@@ -96,22 +96,6 @@ class Sighting:
     seen_at: float = 0.0
 
 
-@dataclass
-class PastFill:
-    """An image that failed in the past and should be filled in: the
-    message it belongs to and how to deliver it (kind, as in pending).
-    author_name, if given, is the name shown for author_uid. url is the
-    address of a shop sticker, whose md5 is its id."""
-    md5: str
-    chat_module_id: str
-    chat_uid: str
-    msg_uid: str
-    kind: str
-    author_uid: Optional[str] = None
-    author_name: Optional[str] = None
-    url: str | None = None
-
-
 class Queue:
     def __init__(self, path: Path):
         self.path = path
@@ -192,32 +176,6 @@ class Queue:
                 return True
             except sqlite3.IntegrityError:
                 return False
-
-    def add_past_fills(self, fills: list[PastFill]) -> int:
-        """Store past fills as pending rows, due now, in one transaction.
-        A message that already has a row is skipped. Returns how many were
-        new."""
-        now = time.time()
-        with self._lock:
-            before = self._con.total_changes
-            self._con.executemany(
-                """
-                INSERT OR IGNORE INTO pending
-                    (hash, msg_uid, chat_module_id, chat_uid, author_uid,
-                     author_name, author_kind, original_url, first_seen,
-                     attempts, next_try_at, kind)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-                """,
-                [
-                    (f.md5, f.msg_uid, f.chat_module_id, f.chat_uid,
-                     f.author_uid, f.author_name,
-                     "named" if f.author_name else "member",
-                     f.url, now, now, f.kind)
-                    for f in fills
-                ],
-            )
-            self._con.commit()
-            return self._con.total_changes - before
 
     def add_sightings(self, sightings: list[Sighting]) -> int:
         """Store sightings in one transaction; ones already stored are
@@ -325,10 +283,3 @@ class Queue:
     def count(self) -> int:
         with self._lock:
             return self._con.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
-
-    def earliest_due(self) -> Optional[float]:
-        with self._lock:
-            r = self._con.execute(
-                "SELECT MIN(next_try_at) FROM pending"
-            ).fetchone()
-        return r[0] if r and r[0] is not None else None

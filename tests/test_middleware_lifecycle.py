@@ -88,7 +88,6 @@ except ImportError:
     httpx_stub = types.ModuleType("httpx")
     httpx_stub.HTTPError = Exception
     httpx_stub.Client = object
-    httpx_stub.AsyncClient = object
     httpx_stub.Response = object
     sys.modules["httpx"] = httpx_stub
 

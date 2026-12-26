@@ -49,10 +49,6 @@ slave_module_ids: []
 # slave_module_ids:
 #   - milkice.qq
 
-# Optional — usually leave empty. Set only if you have multiple master
-# instances and want to pin edits to one.
-master_module_id: ""
-
 # Optional local HTTP endpoint for your uploader. After uploading new
 # images, call GET or POST /refresh to make the middleware immediately
 # try the next 100 pending DB rows instead of waiting for the next scheduled retry.
@@ -63,12 +59,6 @@ refresh_api_port: 8765
 # Empty = no token check on /refresh. If set, pass it as ?token=...,
 # X-Refresh-Token, or Authorization: Bearer ...
 refresh_api_token: ""
-
-# POST /identifiers and /past-fills are refused unless an import token
-# is set and sent as Authorization: Bearer <token>. Mode-600 file with
-# the bare token or a line QQIMG_IMPORT_TOKEN=...
-# Empty = read the QQIMG_IMPORT_TOKEN environment variable.
-import_token_file: ""
 
 # Optional: upload every QQ image that arrives fine to the backup server
 # over WebDAV, at {upload_webdav_url}/{upload_base_path}/{h[:2]}/{h[2:4]}/{h}.
