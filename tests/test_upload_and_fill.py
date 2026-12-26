@@ -472,6 +472,39 @@ class MiddlewareFillTests(unittest.TestCase):
                 self.assertEqual(still_url in requests, filled_with == b"still")
                 self.assertEqual(self.queue.count(), 0)
 
+    @unittest.skipUnless(REAL_HTTPX, "httpx not installed")
+    def test_qq_is_asked_as_a_browser_and_only_the_backup_server_with_the_login(self):
+        httpx, browser = fetch_module.httpx, fetch_module.BROWSER_HEADERS
+        self.mw.cfg.request_headers = {"Authorization": "secret"}
+        self.mw.worker.note_rkey("FRESH")
+        self.mw.process_message(self.failed_shop_sticker())
+        for uid, scheme in (("group_1_101", "https:"), ("group_1_102", "http:")):
+            text = FAILURE_WITH_LINK.replace("https:", scheme)
+            self.mw.process_message(
+                message(MsgType.Text, text, filename=f"{IMAGE_MD5}.image", uid=uid)
+            )
+        sent = {}
+
+        def answer(request):
+            names = {name for name in browser if request.headers.get(name) == browser[name]}
+            sent[str(request.url)] = (request.headers.get("Authorization"), names)
+            return httpx.Response(404)
+
+        client = functools.partial(httpx.Client, transport=httpx.MockTransport(answer))
+        with patch.object(httpx, "Client", client):
+            self.mw.worker.refresh_all_pending()
+
+        picture = "multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&rkey=FRESH"
+        self.assertEqual(sent, {
+            f"https://img.example.com/img/{IMAGE_MD5[:2]}/{IMAGE_MD5[2:4]}/{IMAGE_MD5}": (
+                "secret", set()
+            ),
+            f"https://{picture}": (None, set(browser)),
+            f"http://{picture}": (None, {"User-Agent", "Accept-Language"}),
+            SHOP_URL: (None, set(browser)),
+            SHOP_URL.replace("raw300.gif", "300x300.png"): (None, set(browser)),
+        })
+
     def test_good_shop_sticker_fills_a_failed_one_and_is_not_uploaded(self):
         self.mw.process_message(self.failed_shop_sticker())
         good = message(MsgType.Animation, filename=f"{SHOP_ID}.gif",

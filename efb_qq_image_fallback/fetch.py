@@ -25,6 +25,25 @@ _APPID = re.compile(r"[0-9]+")
 _FILEID = re.compile(r"[A-Za-z0-9_-]+")
 _SHOP_STICKER_URL = re.compile(r"https?://gxh\.vip\.qq\.com/\S*/([0-9a-f]{32})/[^/\s]+")
 
+# What Chrome on an Android phone sends with every request to an https address.
+# The QQ plugin has the same values in its Utils.py. Accept is left out on purpose:
+# with a browser's, QQ might convert the picture, and its MD5 would no longer match.
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/160.0.0.0 Mobile Safari/537.36",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "sec-ch-ua": '"Chromium";v="160", "Google Chrome";v="160", "Not)A;Brand";v="99"',
+    "sec-ch-ua-mobile": "?1",
+    "sec-ch-ua-platform": '"Android"',
+}
+
+
+def _browser_headers(url: str) -> dict:
+    """BROWSER_HEADERS. Browsers send the sec-ch-ua ones over https only."""
+    if url.startswith("https:"):
+        return BROWSER_HEADERS
+    return {k: v for k, v in BROWSER_HEADERS.items() if not k.startswith("sec-")}
+
 
 def redact(text: object) -> str:
     return _RKEY_PARAM.sub("rkey=<redacted>", str(text))
@@ -196,9 +215,12 @@ def fetch_sync(
     headers: Optional[dict] = None,
     raise_on_max_bytes: bool = False,
 ) -> Optional[IO]:
+    """headers are those for the backup server. A request without them is one to QQ."""
+    if headers is None:
+        headers = _browser_headers(url)
     try:
         with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-            with client.stream("GET", url, headers=headers or {}) as resp:
+            with client.stream("GET", url, headers=headers) as resp:
                 if resp.status_code == 404:
                     log.debug("fallback 404 for %s", redact(url))
                     # QQ has only a still picture of some shop stickers.
@@ -245,9 +267,11 @@ async def _store_stream_async(
 async def fetch_async(
     url: str, timeout: float, max_bytes: int = 0, headers: Optional[dict] = None,
 ) -> Optional[IO]:
+    if headers is None:
+        headers = _browser_headers(url)
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as c:
-            async with c.stream("GET", url, headers=headers or {}) as resp:
+            async with c.stream("GET", url, headers=headers) as resp:
                 if resp.status_code == 404:
                     return None
                 if resp.status_code != 200:
