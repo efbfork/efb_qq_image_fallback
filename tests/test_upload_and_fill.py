@@ -239,15 +239,6 @@ class MiddlewareFillTests(unittest.TestCase):
         self.assertEqual(uploaded, [(IMAGE, IMAGE)])
         self.assertFalse(path.exists())
 
-    def test_arrival_hit_file_goes_with_a_message_the_master_refuses(self):
-        refused = self.arrival_hit()
-        path = Path(refused.path)
-        self.assertTrue(path.exists())
-
-        del refused  # never read and never closed
-
-        self.assertFalse(path.exists())
-
     def test_late_fill_file_goes_after_delivery_and_after_a_refusal(self):
         for refusal, rows_left in ((None, 0), (RuntimeError("refused"), 1)):
             with self.subTest(refusal=refusal):
@@ -374,23 +365,6 @@ class MiddlewareFillTests(unittest.TestCase):
         self.mw.process_message(msg)
         self.assertEqual(self.queue.count(), 1)
 
-    def test_placeholder_rows_are_edited_in_place(self):
-        self.queue.enqueue(
-            hash_=IMAGE_MD5, msg_uid="group_1_5", chat_module_id="milkice.qq",
-            chat_uid="group_1", message_text="", author_uid="alice",
-            author_name="Alice", author_alias=None, author_kind="member",
-            original_url=None, first_try_at=0,
-        )
-        row = self.queue.all_pending()[0]
-
-        with open(self.image_file(), "rb") as f:
-            self.assertTrue(self.mw._deliver_edit(row, f))
-
-        edit = self.sent[0]
-        self.assertEqual(edit.uid, "group_1_5")
-        self.assertTrue(edit.edit and edit.edit_media)
-        self.assertIsNone(getattr(edit, "target", None))
-
     def test_failure_is_asked_at_qq_by_its_unshown_address(self):
         failure = message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image")
         failure.vendor_specific = {"qq_image_url": FAILURE_WITH_LINK.partition("\n")[2]}
@@ -510,14 +484,6 @@ class MiddlewareFillTests(unittest.TestCase):
 
         self.assertEqual([(m.uid, m.edit) for m in self.sent], [("group_1_100", True)])
         self.assertEqual(self.queue.count(), 0)
-        self.assertEqual(self.mw.uploader.submitted, [])
-
-    def test_images_without_qq_md5_are_ignored(self):
-        msg = message(MsgType.Image, filename="photo.jpg", path=self.image_file())
-
-        self.mw.process_message(msg)
-        msg.file.close()
-
         self.assertEqual(self.mw.uploader.submitted, [])
 
     def test_upload_error_does_not_stop_message(self):

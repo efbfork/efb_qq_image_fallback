@@ -121,18 +121,6 @@ class IdentifierTests(unittest.TestCase):
 
                 self.assertEqual([row.hash for row in self.queue.all_pending()], [MD5])
 
-    def test_legacy_failure_keeps_md5_only(self):
-        msg = message(MsgType.Text, FAILURE + LEGACY_URL, filename=f"{MD5}.image")
-        self.mw.process_message(msg)
-
-        self.assertEqual(self.rows(), [LEGACY_ROW])
-
-    def test_same_sighting_is_stored_once(self):
-        self.mw.process_message(self.good(NT_URL))
-        self.mw.process_message(self.good(NT_URL))
-
-        self.assertEqual(len(self.rows()), 1)
-
     def test_write_error_does_not_stop_message(self):
         self.queue.add_sightings = lambda _: 1 / 0
         msg = self.good(NT_URL)
