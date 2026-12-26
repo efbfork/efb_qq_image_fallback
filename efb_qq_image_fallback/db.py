@@ -117,7 +117,10 @@ class Queue:
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._con = sqlite3.connect(str(path), check_same_thread=False)
+        # IMMEDIATE: a write that another program holds up opens no transaction.
+        # Left open, the next read would tie it to the file as it is then, and
+        # SQLite would refuse every later write.
+        self._con = sqlite3.connect(str(path), check_same_thread=False, isolation_level="IMMEDIATE")
         try:
             # A program that reads the file no longer holds up writes to it.
             self._con.execute("PRAGMA journal_mode=WAL")

@@ -337,6 +337,9 @@ class MiddlewareFillTests(unittest.TestCase):
         self.assertEqual(reader.execute(uids).fetchall(), [("past",), ("new",)])
 
     def test_start_goes_on_while_a_queue_of_an_older_version_is_read(self):
+        self.mw.process_message(
+            message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image")
+        )
         self.queue._con.execute("PRAGMA journal_mode=DELETE")
         self.queue.close()
         reader = sqlite3.connect(self.queue.path)
@@ -348,17 +351,28 @@ class MiddlewareFillTests(unittest.TestCase):
         with patch.object(sqlite3, "connect", no_wait), self.assertLogs("efb_qq_image_fallback.db", "WARNING"):
             self.queue = Queue(self.queue.path)
 
-        self.assertEqual(self.queue.count(), 0)
+        # The removal after a delivery cannot be committed, but the picture is not sent again.
+        [row] = self.queue.all_pending()
+        with self.assertRaises(sqlite3.OperationalError):
+            self.queue.remove(row.id)
+        self.assertEqual(self.queue.all_pending(), [])
 
     def test_failure_text_goes_on_when_it_cannot_be_queued(self):
         writer = sqlite3.connect(self.queue.path)
         self.addCleanup(writer.close)
         writer.execute("BEGIN IMMEDIATE")
+        writer.execute("INSERT INTO image_sighting (md5, seen_at) VALUES ('other', 1)")
         self.queue._con.execute("PRAGMA busy_timeout=0")
         msg = message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image")
 
         with self.assertLogs("efb_qq_image_fallback.db", "ERROR"):
             self.assertIs(self.mw.process_message(msg), msg)
+
+        # Also after a read in between, the next write works once the other program is done.
+        self.assertEqual(self.queue.count(), 0)
+        writer.commit()
+        self.mw.process_message(msg)
+        self.assertEqual(self.queue.count(), 1)
 
     def test_placeholder_rows_are_edited_in_place(self):
         self.queue.enqueue(
