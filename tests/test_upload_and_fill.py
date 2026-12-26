@@ -1,5 +1,6 @@
 import functools
 import hashlib
+import multiprocessing
 import os
 import sys
 import tempfile
@@ -23,6 +24,7 @@ QQImageFallbackMiddleware = middleware_module.QQImageFallbackMiddleware
 RetryWorker = middleware_module.RetryWorker
 Uploader = middleware_module.Uploader
 fetch_module = sys.modules["efb_qq_image_fallback.fetch"]
+upload_module = sys.modules["efb_qq_image_fallback.upload"]
 worker_module = sys.modules["efb_qq_image_fallback.worker"]
 
 IMAGE = b"GIF89a fake image bytes"
@@ -485,6 +487,9 @@ class MiddlewareFillTests(unittest.TestCase):
 class FakeWebDAV(BaseHTTPRequestHandler):
     files: ClassVar[dict] = {}
     collections: ClassVar[set] = set()
+    stored: ClassVar[list] = []  # the path of each whole file that came in
+    refusals = 0  # how many requests are still refused
+    cut = None  # an event: set once a piece of the next upload is in, which then gets no answer
     auth = "Basic " + __import__("base64").b64encode(b"u:p").decode()
 
     def _authorized(self):
@@ -499,6 +504,10 @@ class FakeWebDAV(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_HEAD(self):
+        if FakeWebDAV.refusals:
+            FakeWebDAV.refusals -= 1
+            self._reply(503)
+            return
         # Public read endpoint: no credentials sent, none needed.
         if "Authorization" in self.headers or not self.path.startswith("/img/"):
             self._reply(400)
@@ -509,11 +518,19 @@ class FakeWebDAV(BaseHTTPRequestHandler):
     def do_PUT(self):
         if not self._authorized():
             return
+        if self.cut is not None and not self.cut.is_set():
+            # OpenList keeps the piece it got under the name of the file.
+            self.files[self.path] = self.rfile.read(5)
+            self.cut.set()
+            self.rfile.read()  # until the client is gone
+            self.close_connection = True
+            return
         body = self.rfile.read(int(self.headers["Content-Length"]))
         if self.path.rsplit("/", 1)[0] + "/" not in self.collections:
             self._reply(409)
             return
         self.files[self.path] = body
+        self.stored.append(self.path)
         self._reply(201)
 
     def do_MKCOL(self):
@@ -525,39 +542,66 @@ class FakeWebDAV(BaseHTTPRequestHandler):
         pass
 
 
+def upload_until_killed(cfg, folder):
+    Uploader(cfg, "p", folder, should_stop=lambda: False).run()
+
+
 class UploaderTests(unittest.TestCase):
     def setUp(self):
         FakeWebDAV.files = {}
         FakeWebDAV.collections = set()
+        FakeWebDAV.stored = []
+        FakeWebDAV.refusals = 0
+        FakeWebDAV.cut = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeWebDAV)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
-        cfg = Config(
+        self.cfg = Config(
             server_base_url=f"http://127.0.0.1:{self.server.server_port}/img",
             upload_webdav_url=f"http://127.0.0.1:{self.server.server_port}/dav",
             upload_base_path="/qqimg/",
             upload_user="u",
             worker_timeout_seconds=5,
         )
-        self.uploader = Uploader(cfg, "p", should_stop=lambda: False)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        self.waiting = Path(self.tmp.name) / "uploads"
+        self.uploader = self.new_uploader()
 
-    def run_uploads(self, *items):
+    def new_uploader(self):
+        return Uploader(self.cfg, "p", self.waiting, should_stop=lambda: False)
+
+    def submit(self, *items):
         for hash_, data in items:
             src = Path(self.tmp.name) / hash_
             src.write_bytes(data)
             self.uploader.submit(hash_, str(src))
             src.unlink()  # bytes must already be copied
+
+    def upload_all(self):
         self.uploader.start()
-        counts = self.uploader.counts
-        deadline = time.time() + 5
-        while (counts["stored"] + counts["skipped"] + counts["failed"] < len(items)
-               and time.time() < deadline):
-            time.sleep(0.01)
+        self.wait_until(lambda: not os.listdir(self.waiting))
         self.uploader.stop()
         self.uploader.join(timeout=5)
+
+    def run_uploads(self, *items):
+        self.submit(*items)
+        self.upload_all()
+
+    def wait_until(self, reached):
+        deadline = time.time() + 10
+        while not reached():
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.01)
+
+    def assert_stored_once(self, *images):
+        by_path = {}
+        for data in images:
+            md5 = hashlib.md5(data).hexdigest()
+            by_path[f"/dav/qqimg/{md5[:2]}/{md5[2:4]}/{md5}"] = data
+        self.assertEqual(FakeWebDAV.files, by_path)
+        self.assertEqual(sorted(FakeWebDAV.stored), sorted(by_path))
 
     def test_missing_image_is_put_with_parent_collections(self):
         self.run_uploads((IMAGE_MD5, IMAGE))
@@ -574,6 +618,81 @@ class UploaderTests(unittest.TestCase):
         self.run_uploads((IMAGE_MD5, IMAGE), ("0" * 32, b"not this md5"))
 
         self.assertEqual(FakeWebDAV.files, {key: b"already there"})
+        self.assertEqual(self.uploader.counts,
+                         {"received": 2, "stored": 0, "skipped": 1, "failed": 1})
+
+    def test_images_waiting_at_a_stop_are_stored_after_the_next_start(self):
+        self.cfg.upload_password_file = str(Path(self.tmp.name) / "password")
+        Path(self.cfg.upload_password_file).write_text("p")
+        images = [IMAGE + bytes([n]) for n in range(3)]
+        FakeWebDAV.refusals = 1  # so that all still wait at the stop
+
+        def start():
+            with patch.object(Config, "load", return_value=self.cfg):
+                return QQImageFallbackMiddleware()
+
+        first = start()
+        for n, data in enumerate(images):
+            src = Path(self.tmp.name) / "slave-download"
+            src.write_bytes(data)
+            good = message(MsgType.Image, filename=f"{hashlib.md5(data).hexdigest()}.image",
+                           path=str(src), uid=f"group_1_{n}")
+            first.process_message(good)
+            good.file.close()
+        self.wait_until(lambda: not FakeWebDAV.refusals)
+        first.stop()
+        self.assertEqual(FakeWebDAV.files, {})
+
+        second = start()
+        second.process_message(message(MsgType.Text, "the first message after the start"))
+        self.wait_until(lambda: len(FakeWebDAV.stored) == len(images))
+        second.stop()
+
+        self.assert_stored_once(*images)
+        self.assertEqual(list(Path(os.environ["EFB_DATA_PATH"]).rglob("uploads/*")), [])
+
+    def test_images_waiting_at_a_kill_are_stored_whole_after_the_next_start(self):
+        images = [IMAGE + bytes([n]) for n in range(3)]
+        self.submit(*((hashlib.md5(data).hexdigest(), data) for data in images))
+        (self.waiting / "qqimg-copy-half").write_bytes(b"GIF")  # killed while copying
+        for data in images:
+            md5 = hashlib.md5(data).hexdigest()
+            FakeWebDAV.collections |= {f"/dav/qqimg/{md5[:2]}/{md5[2:4]}/"}
+        FakeWebDAV.cut = threading.Event()
+        efb = multiprocessing.get_context("spawn").Process(
+            target=upload_until_killed, args=(self.cfg, self.waiting)
+        )
+        efb.start()
+        self.assertTrue(FakeWebDAV.cut.wait(30))
+        efb.kill()
+        efb.join()
+        self.assertEqual(list(FakeWebDAV.files.values()), [IMAGE[:5]])
+
+        self.uploader = self.new_uploader()
+        self.upload_all()
+
+        self.assert_stored_once(*images)
+
+    def test_failed_upload_is_tried_again_unless_the_image_is_a_week_old(self):
+        old, new = IMAGE + b"old", IMAGE + b"new"
+        self.submit(*((hashlib.md5(data).hexdigest(), data) for data in (old, new)))
+        os.utime(self.waiting / hashlib.md5(old).hexdigest(), (0, 0))
+        FakeWebDAV.refusals = 2
+
+        with patch.object(upload_module, "_RETRY_SECONDS", 0):
+            self.upload_all()
+
+        self.assert_stored_once(new)
+        self.assertEqual(self.uploader.counts,
+                         {"received": 2, "stored": 1, "skipped": 0, "failed": 1})
+
+    def test_images_left_by_the_last_run_count_towards_the_limit(self):
+        with patch.object(upload_module, "_QUEUE_SIZE", 2):
+            self.submit(("0" * 32, b"0"), ("1" * 32, b"1"))
+            self.uploader = self.new_uploader()
+            self.submit(("0" * 32, b"0"), ("2" * 32, b"2"))
+
+        self.assertEqual(sorted(os.listdir(self.waiting)), ["0" * 32, "1" * 32])
         self.assertEqual(self.uploader.counts,
                          {"received": 2, "stored": 0, "skipped": 1, "failed": 1})
 

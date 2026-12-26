@@ -108,8 +108,11 @@ and must be served at `{server_base_url}/{h[:2]}/{h[2:4]}/{h}`. The
 password is never put in `config.yaml`: `upload_password_file` (mode 600)
 holds either the bare password or a line `QQIMG_WEBDAV_PASSWORD=...`;
 without it the `QQIMG_WEBDAV_PASSWORD` environment variable is used.
-Uploads wait in a bounded in-memory queue of 1000 images; when it is full,
-new images are not uploaded (counted as failed).
+Images wait for their upload as files in the middleware's `uploads` folder,
+also through a restart. At most 1000 wait; beyond that, new images are not
+uploaded (counted as failed). After a failed upload the next one is tried
+5 minutes later; an image whose upload still fails a week after it arrived
+is dropped and counted as failed.
 
 ### Local refresh API
 
@@ -233,6 +236,10 @@ quiet, for at most an hour. The activity is tracked in memory, so after a
 restart every chat counts as quiet.
 
 ## Runtime data
+
+Images still to be uploaded are in the `uploads` folder next to
+`config.yaml`, each named after its MD5 (with `.begun` added once its upload
+has begun).
 
 Both tables are in ETM's database, so a backup of that has them too:
 

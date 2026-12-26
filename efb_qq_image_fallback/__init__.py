@@ -27,7 +27,7 @@ from urllib.parse import parse_qs, urlparse
 from ehforwarderbot import Message, MsgType, Status, coordinator
 from ehforwarderbot.middleware import Middleware
 from ehforwarderbot.types import InstanceID, ModuleID
-from ehforwarderbot.utils import get_config_path
+from ehforwarderbot.utils import get_config_path, get_data_path
 
 from .config import Config
 from .db import PendingRow, Queue
@@ -210,7 +210,8 @@ class QQImageFallbackMiddleware(Middleware):
         if self.cfg.upload_user and not password:
             log.warning("upload_user is set but no password found; uploads disabled")
             return None
-        return Uploader(self.cfg, password, should_stop=self._should_stop)
+        folder = get_data_path(self.middleware_id) / "uploads"
+        return Uploader(self.cfg, password, folder, should_stop=self._should_stop)
 
     def stop_polling(self) -> None:
         """Optional EFB hook. Not abstract on Middleware, but if the
