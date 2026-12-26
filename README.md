@@ -235,6 +235,10 @@ restart every chat counts as quiet.
 
 - Pending queue and image identifiers: `~/.ehforwarderbot/profiles/<profile>/qqimg.fallback/queue.sqlite`
 
+While EFB runs, and after a crash, the newest rows can be only in
+`queue.sqlite-wal` next to it, so the files belong together: copy, restore
+or delete `queue.sqlite*` as a whole, with EFB stopped.
+
 Safe to delete if you want to blow away in-flight retries (it also
 drops the recorded image identifiers). The
 middleware re-creates it on startup.
