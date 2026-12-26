@@ -1,3 +1,4 @@
+import enum
 import importlib.util
 import sys
 import tempfile
@@ -21,7 +22,7 @@ if "ehforwarderbot" not in sys.modules:
     class Message:
         pass
 
-    class MsgType:
+    class MsgType(enum.Enum):
         Text = "text"
         Image = "image"
         Animation = "animation"

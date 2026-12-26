@@ -60,12 +60,14 @@ _FAIL_MARKERS = (
 _FAIL_TEXT = re.compile(r"\[Image download failed[^\]\n]*\](?:\nhttps?://\S+)?")
 
 
-# Set in vendor_specific of the messages this middleware sends itself, so
-# they do not count as QQ activity.
+# Set in vendor_specific of the messages this middleware sends itself; ETM
+# turns a text into its missing picture only by an edit with it.
 _FILL_MARK = "qqimg_fill"
 # Set in vendor_specific by the QQ slave on a picture that QQ marks as a
 # sticker, failed or not; ETM sends an image with it as a sticker.
 _STICKER_MARK = "blueset.telegram.qq_sticker"
+# Set by the QQ slave on each part of a message it splits.
+_PART_MARK = "blueset.telegram.message_part"
 
 _PAST_FILL_KINDS = ("placeholder", "text")
 
@@ -130,13 +132,6 @@ class QQImageFallbackMiddleware(Middleware):
             chan = getattr(message.chat, "module_id", None)
             if chan and chan not in self.cfg.slave_module_ids:
                 return message
-
-        own = (getattr(message, "vendor_specific", None) or {}).get(_FILL_MARK)
-        if self.worker is not None and not own:
-            self.worker.note_chat_activity(
-                str(getattr(message.chat, "module_id", "") or ""),
-                str(message.chat.uid),
-            )
 
         if message.type in (MsgType.Image, MsgType.Animation):
             try:
@@ -565,7 +560,7 @@ class QQImageFallbackMiddleware(Middleware):
     ) -> Message:
         """Try the fallback server once (if enabled); on a hit the failure
         text becomes the real image. On a miss the text stays as it is
-        and the hash is queued, so the image can be sent as a reply later.
+        and the hash is queued, so the image can be edited into it later.
         A shop sticker is only queued: the worker reads it from original_url
         and edits it into the message.
         """
@@ -631,9 +626,9 @@ class QQImageFallbackMiddleware(Middleware):
     # --- edit delivery (called from worker thread) ----------------------
 
     def _deliver_edit(self, row: PendingRow, fresh_file) -> bool:
-        """Called by RetryWorker with the recovered image. A placeholder
-        image or a shop sticker's name is edited in place; a failure text
-        gets the image as a reply quoting it.
+        """Called by RetryWorker with the recovered image, which is edited
+        into its message. A failure text whose message cannot show it gets
+        the image as a reply quoting it.
         """
         if self._should_stop():
             return False
@@ -656,34 +651,30 @@ class QQImageFallbackMiddleware(Middleware):
                 return False
 
             author = _resolve_author(chat, row)
-            edit = Message()
-            edit.chat = chat
-            edit.author = author
-            edit.text = ""
-            _attach_image(edit, fresh_file, filename_stem=row.hash)
-            edit.deliver_to = coordinator.master
-            edit.vendor_specific = {_FILL_MARK: True}
-            if row.sticker:
-                edit.vendor_specific[_STICKER_MARK] = True
-            if row.kind == "text":
-                target = Message()
-                target.chat = chat
-                target.author = author
-                target.uid = row.msg_uid
-                target.type = MsgType.Text
-                target.text = row.message_text
-                edit.uid = f"{row.msg_uid}.fill"
-                edit.target = target
-            else:
-                edit.uid = row.msg_uid
-                edit.edit = True
-                edit.edit_media = True
-
+            edit = _image_message(row, chat, author, fresh_file)
+            edit.uid = row.msg_uid
+            edit.edit = True
+            edit.edit_media = True
             with _given_name_shown(row, author):
+                texts = _telegram_texts(row) if row.kind == "text" else []
                 coordinator.send_message(edit)
+                # ETM does not say when it leaves a text as it is.
+                unfilled = bool(texts) and _telegram_texts(row) == texts
+                if unfilled:
+                    target = Message()
+                    target.chat = chat
+                    target.author = author
+                    target.uid = row.msg_uid
+                    target.type = MsgType.Text
+                    target.text = row.message_text
+                    with open(fresh_file.name, "rb") as file:  # ETM closed the other
+                        reply = _image_message(row, chat, author, file)
+                        reply.uid = f"{row.msg_uid}.fill"
+                        reply.target = target
+                        coordinator.send_message(reply)
             log.info(
                 "delivered %s hash=%s msg=%s chat=%s",
-                "reply" if row.kind == "text" else "edit",
+                "reply" if unfilled else "edit",
                 row.hash, row.msg_uid, row.chat_uid,
             )
             return True
@@ -858,6 +849,40 @@ def _attach_image(message: Message, file, filename_stem: str = "qqfallback") -> 
     message.filename = f"{filename_stem}.{ext}"
     if "gif" in mime:
         message.type = MsgType.Animation
+
+
+def _image_message(row: PendingRow, chat, author, file) -> Message:
+    message = Message()
+    message.chat = chat
+    message.author = author
+    message.text = ""
+    _attach_image(message, file, filename_stem=row.hash)
+    message.deliver_to = coordinator.master
+    message.vendor_specific = {_FILL_MARK: True}
+    if row.sticker:
+        message.vendor_specific[_STICKER_MARK] = True
+    return message
+
+
+def _telegram_texts(row: PendingRow) -> list[tuple[str, str]]:
+    """The Telegram messages that hold this failure text, as ETM logged them,
+    each with its type, which changes when an edit makes it a picture. Two
+    have no entry, as ETM fills them without fail: a text it has not sent
+    yet, and a part of a QQ message that was split."""
+    db = getattr(coordinator.master, "db", None)
+    if db is None:
+        return []
+    texts = []
+    for entry in db.get_source_message_logs(f"{row.chat_module_id} {row.chat_uid}", row.msg_uid):
+        if entry.aggregate:  # several QQ messages in one
+            member = next(m for m in entry.aggregate["children"] if m["source_id"] == row.msg_uid)
+            source = entry.build_source_member(member, coordinator.master.chat_manager)
+            holds = source.type == MsgType.Text and not (source.vendor_specific or {}).get(_PART_MARK)
+        else:
+            holds = entry.msg_type == MsgType.Text.name
+        if holds:
+            texts.append((entry.master_msg_id, entry.msg_type))
+    return texts
 
 
 def _author_info(author) -> tuple[Optional[str], Optional[str], Optional[str], str]:

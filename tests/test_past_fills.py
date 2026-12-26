@@ -16,19 +16,16 @@ from test_upload_and_fill import (
     FakeChat,
     FakeSlave,
     backup_server_hit,
-    message,
     worker_module,
 )
 
 Config = middleware_module.Config
 Queue = middleware_module.Queue
-MsgType = middleware_module.MsgType
 RetryWorker = middleware_module.RetryWorker
 QQImageFallbackMiddleware = middleware_module.QQImageFallbackMiddleware
 
 MD5 = "0123456789abcdef0123456789abcdef"
 MD5_B = "fedcba9876543210fedcba9876543210"
-CHAT_KEY = "milkice.qq:group_1"
 TOKEN = "s3cret"
 FILL = {
     "md5": MD5.upper(), "chat_module_id": "milkice.qq", "chat_uid": "group_1",
@@ -68,7 +65,6 @@ class PastFillTests(unittest.TestCase):
             refresh_api_enabled=True,
             refresh_api_port=0,
             import_token_file=str(token_file),
-            fill_quiet_seconds=60,
         )
         self.mw = self.start(self.cfg)
         self.delivered = []
@@ -109,10 +105,6 @@ class PastFillTests(unittest.TestCase):
     def sightings(self):
         sql = "SELECT COUNT(*) FROM image_sighting"
         return self.queue._con.execute(sql).fetchone()[0]
-
-    def fill_row(self, kind="placeholder"):
-        self.post({"rows": [dict(FILL, kind=kind)]})
-        return self.queue.all_pending()[0]
 
     def test_imports_need_the_configured_token(self):
         for path in ("/past-fills", "/identifiers"):
@@ -207,74 +199,6 @@ class PastFillTests(unittest.TestCase):
             [SHOP_URL, f"https://img.example.com/img/01/23/{MD5}"],
         )
         self.assertEqual(len(self.delivered), 2)
-
-    def test_edit_goes_out_at_once_in_a_busy_chat(self):
-        row = self.fill_row()
-        self.mw.process_message(message(MsgType.Text, "hello"))
-
-        self.worker._deliver_rows([row], {MD5: str(self.image)})
-
-        self.assertEqual(self.delivered, [row.id])
-
-    def test_busy_chat_defers_a_reply_until_quiet(self):
-        row = self.fill_row("text")
-        self.mw.process_message(message(MsgType.Text, "hello"))
-
-        self.worker._deliver_rows([row], {MD5: str(self.image)})
-
-        self.assertEqual(self.delivered, [])
-        deferred = self.queue.all_pending()[0]
-        self.assertGreater(deferred.next_try_at, row.next_try_at + 50)
-        self.assertEqual(deferred.attempts, 0)
-        self.assertEqual(self.queue.due(), [])
-
-        self.worker._chat_activity[CHAT_KEY] -= 61
-        self.worker._deliver_rows([deferred], {MD5: str(self.image)})
-
-        self.assertEqual(self.delivered, [row.id])
-        self.assertEqual(self.queue.count(), 0)
-
-    def test_chat_waking_up_during_the_download_defers_the_reply(self):
-        self.fill_row("text")
-
-        def download(*_args, **_kwargs):
-            self.mw.process_message(message(MsgType.Text, "hello"))
-            return backup_server_hit()
-
-        with patch.object(worker_module, "fetch_sync", download):
-            self.worker._tick()
-
-        self.assertEqual(self.delivered, [])
-        self.assertEqual(self.queue.count(), 1)
-
-    def test_other_chats_and_zero_quiet_time_deliver(self):
-        row = self.fill_row("text")
-        self.mw.process_message(message(MsgType.Text, "hello"))
-        other = type(row)(**{**row.__dict__, "chat_uid": "group_2"})
-
-        self.worker._deliver_rows([other], {MD5: str(self.image)})
-        self.assertEqual(self.delivered, [row.id])
-
-        self.cfg.fill_quiet_seconds = 0
-        self.worker._deliver_rows([row], {MD5: str(self.image)})
-        self.assertEqual(self.delivered, [row.id, row.id])
-
-    def test_own_fill_does_not_count_as_activity(self):
-        sent = []
-        coordinator = types.SimpleNamespace(
-            slaves={"milkice.qq": FakeSlave(FakeChat())}, master="master",
-            send_message=sent.append,
-        )
-        row = self.fill_row()
-
-        with (
-            patch.object(middleware_module, "coordinator", coordinator),
-            open(self.image, "rb") as f,
-        ):
-            self.assertTrue(self.mw._deliver_edit(row, f))
-        self.mw.process_message(sent[0])
-
-        self.assertEqual(self.worker._chat_activity, {})
 
     def shown_author(self, qq_chat, etm_chat, **author):
         """The (uid, name) a fill is shown with by a master that, like ETM,

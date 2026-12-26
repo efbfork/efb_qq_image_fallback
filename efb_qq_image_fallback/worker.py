@@ -44,8 +44,6 @@ _BATCH_SIZE = 100
 
 # Copies of later good arrivals waiting to fill pending rows.
 _LOCAL_FILES_QUEUE_SIZE = 100
-# How long a copy is kept for rows whose chat is not yet quiet.
-_LOCAL_FILE_MAX_HOLD = 60 * 60
 
 # An rkey seen on a good group image still works for about an hour.
 _FRESH_RKEY_MAX_AGE = 50 * 60
@@ -74,10 +72,8 @@ class RetryWorker(threading.Thread):
         self._rkey_lock = threading.Lock()
         self._fresh_rkey: Optional[tuple[str, float]] = None
         self._refresh_lock = threading.Lock()
-        # chat key -> time.monotonic() of its latest QQ message.
-        self._chat_activity: dict[str, float] = {}
-        # (hash, path, time.monotonic() when offered)
-        self._local_files: stdqueue.Queue[tuple[str, str, float]] = stdqueue.Queue(
+        # (hash, path)
+        self._local_files: stdqueue.Queue[tuple[str, str]] = stdqueue.Queue(
             maxsize=_LOCAL_FILES_QUEUE_SIZE
         )
 
@@ -89,14 +85,10 @@ class RetryWorker(threading.Thread):
         pending rows with the same hash on the next tick. The worker
         deletes the file. Returns False (caller keeps the file) if full."""
         try:
-            self._local_files.put_nowait((hash_, path, time.monotonic()))
+            self._local_files.put_nowait((hash_, path))
             return True
         except stdqueue.Full:
             return False
-
-    def note_chat_activity(self, module_id: str, chat_uid: str) -> None:
-        """A QQ message just passed in this chat: replies into it wait."""
-        self._chat_activity[f"{module_id}:{chat_uid}"] = time.monotonic()
 
     def note_rkey(self, rkey: str) -> None:
         """Remember the rkey of a group image that just downloaded fine.
@@ -125,7 +117,7 @@ class RetryWorker(threading.Thread):
                 self._sleep(self.cfg.poll_interval_seconds)
         while True:
             try:
-                _, path, _ = self._local_files.get_nowait()
+                _, path = self._local_files.get_nowait()
             except stdqueue.Empty:
                 break
             unlink_quietly(path)
@@ -167,42 +159,22 @@ class RetryWorker(threading.Thread):
             self._refresh_lock.release()
 
     def _fill_from_local_files(self) -> None:
-        """Fill pending rows from copies of later good arrivals. A copy is
-        kept for the next tick while some of its rows wait for their chat
-        to go quiet, for up to _LOCAL_FILE_MAX_HOLD."""
-        held: list[tuple[str, str, float]] = []
-        try:
-            while not self._should_stop():
-                try:
-                    hash_, path, offered_at = self._local_files.get_nowait()
-                except stdqueue.Empty:
-                    break
-                keep = False
-                try:
-                    rows = self.queue.pending_by_hashes([hash_])
-                    ready = [r for r in rows if not self._defer_if_busy(r)]
-                    waiting = len(rows) - len(ready)
-                    if ready:
-                        log.info(
-                            "filling %d pending entries for hash=%s from a later copy",
-                            len(ready), hash_,
-                        )
-                        waiting += self._deliver_rows(ready, {hash_: path})
-                    keep = (
-                        waiting > 0
-                        and time.monotonic() - offered_at < _LOCAL_FILE_MAX_HOLD
+        """Fill pending rows from copies of later good arrivals."""
+        while not self._should_stop():
+            try:
+                hash_, path = self._local_files.get_nowait()
+            except stdqueue.Empty:
+                return
+            try:
+                rows = self.queue.pending_by_hashes([hash_])
+                if rows:
+                    log.info(
+                        "filling %d pending entries for hash=%s from a later copy",
+                        len(rows), hash_,
                     )
-                finally:
-                    if keep:
-                        held.append((hash_, path, offered_at))
-                    else:
-                        unlink_quietly(path)
-        finally:
-            for item in held:
-                try:
-                    self._local_files.put_nowait(item)
-                except stdqueue.Full:
-                    unlink_quietly(item[1])
+                    self._deliver_rows(rows, {hash_: path})
+            finally:
+                unlink_quietly(path)
 
     def refresh_all_pending(self) -> int:
         """Immediately try the next batch of pending rows, ignoring
@@ -241,10 +213,6 @@ class RetryWorker(threading.Thread):
     def _process_rows(
         self, rows: list[PendingRow], reschedule_misses: bool
     ) -> None:
-        rows = [r for r in rows if not self._defer_if_busy(r)]
-        if not rows:
-            return
-
         by_hash = _group_by_hash(rows)
         payloads: dict[str, object] = {}
         retained_bytes = 0
@@ -361,19 +329,12 @@ class RetryWorker(threading.Thread):
             return file
         return None
 
-    def _deliver_rows(self, rows: list[PendingRow], paths: dict[str, str]) -> int:
-        """Deliver rows. Returns how many were deferred because their chat
-        woke up meanwhile."""
-        deferred = 0
+    def _deliver_rows(self, rows: list[PendingRow], paths: dict[str, str]) -> None:
         for r in _fair_delivery_order(rows):
             if self._should_stop():
                 break
             path = paths.get(r.hash)
             if path is None:
-                continue
-            # The chat may have woken up during the downloads and the rows before.
-            if self._defer_if_busy(r):
-                deferred += 1
                 continue
 
             try:
@@ -388,7 +349,6 @@ class RetryWorker(threading.Thread):
             elif not self._should_stop():
                 # Treat as transient: bump and reschedule
                 self._reschedule_one(r)
-        return deferred
 
     def _reschedule_all(self, rows: list[PendingRow]) -> None:
         for r in rows:
@@ -398,19 +358,6 @@ class RetryWorker(threading.Thread):
         next_at = time.time() + max(1, int(self.cfg.poll_interval_seconds))
         for r in rows:
             self.queue.defer(r.id, next_at)
-
-    def _defer_if_busy(self, row: PendingRow) -> bool:
-        """Push a row that is sent as a reply back until its chat has been
-        quiet long enough. Returns True if it was deferred."""
-        quiet = float(self.cfg.fill_quiet_seconds)
-        last = self._chat_activity.get(_chat_key(row))
-        if row.kind != "text" or quiet <= 0 or last is None:
-            return False
-        wait = quiet - (time.monotonic() - last)
-        if wait <= 0:
-            return False
-        self.queue.defer(row.id, time.time() + wait)
-        return True
 
     def _reschedule_one(self, r: PendingRow) -> None:
         new_attempts = r.attempts + 1

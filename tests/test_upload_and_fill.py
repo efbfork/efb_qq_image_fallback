@@ -33,6 +33,7 @@ FAILURE_WITH_LINK = (
     "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&rkey=def"
 )
 STICKER_MARK = "blueset.telegram.qq_sticker"  # as the QQ slave sets it and ETM reads it
+PART_MARK = "blueset.telegram.message_part"  # likewise, on a part of a split message
 SHOP_ID = "c47badad66f4e29d83d058e2b816f3a8"
 SHOP_URL = f"https://gxh.vip.qq.com/club/item/parcel/item/c4/{SHOP_ID}/raw300.gif"
 REAL_HTTPX = hasattr(sys.modules["httpx"], "__version__")  # not the test stub
@@ -83,6 +84,19 @@ def message(type_, text="", filename=None, path=None, uid="group_1_100"):
     return msg
 
 
+def logged_message(msg_type, children=()):
+    """ETM's log entry of a Telegram message. children are the texts of a
+    merged one: (message uid, vendor_specific)."""
+    vendors = dict(children)
+    return types.SimpleNamespace(
+        master_msg_id="1.2", msg_type=msg_type,
+        aggregate={"children": [{"source_id": uid} for uid in vendors]} if vendors else None,
+        build_source_member=lambda member, _: types.SimpleNamespace(
+            type=MsgType.Text, vendor_specific=vendors[member["source_id"]]
+        ),
+    )
+
+
 class MiddlewareFillTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -91,7 +105,6 @@ class MiddlewareFillTests(unittest.TestCase):
         cfg = Config(
             server_base_url="https://img.example.com/img",
             sync_attempt_on_arrival=False,
-            fill_quiet_seconds=0,
         )
         with (
             patch.object(Config, "load", return_value=cfg),
@@ -135,7 +148,7 @@ class MiddlewareFillTests(unittest.TestCase):
         rows = self.queue.pending_by_hashes([IMAGE_MD5])
         self.assertEqual([(r.msg_uid, r.kind) for r in rows], [("group_1_100", "text")])
 
-    def test_good_image_is_uploaded_and_fills_earlier_failure_with_reply(self):
+    def test_good_image_is_uploaded_and_edited_into_an_earlier_failure(self):
         self.mw.process_message(
             message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image")
         )
@@ -149,51 +162,12 @@ class MiddlewareFillTests(unittest.TestCase):
         self.mw.worker._fill_from_local_files()
 
         self.assertEqual(self.mw.uploader.submitted, [(IMAGE_MD5, src)])
-        self.assertEqual(len(self.sent), 1)
-        reply = self.sent[0]
-        self.assertEqual(reply.target.uid, "group_1_100")
-        self.assertIs(reply.target.chat, self.chat)
-        self.assertFalse(getattr(reply, "edit", False))
-        self.assertEqual(reply.text, "")
-        self.assertEqual(reply.uid, "group_1_100.fill")
+        [edit] = self.sent
+        self.assertEqual(edit.uid, "group_1_100")
+        self.assertTrue(edit.edit and edit.edit_media)
+        self.assertIsNone(getattr(edit, "target", None))
+        self.assertEqual(edit.text, "")
         self.assertEqual(self.queue.count(), 0)
-
-    def test_good_copy_in_busy_chat_fills_once_the_chat_is_quiet(self):
-        self.mw.cfg.fill_quiet_seconds = 180
-        self.mw.process_message(
-            message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image")
-        )
-        # The image is sent again, fine, in the same chat.
-        good = message(MsgType.Image, filename=f"{IMAGE_MD5}.image.png",
-                       path=self.image_file(), uid="group_1_101")
-        self.mw.process_message(good)
-        good.file.close()
-
-        self.mw.worker._fill_from_local_files()
-        self.assertEqual(self.sent, [])
-        self.assertEqual(self.queue.count(), 1)
-
-        self.mw.worker._chat_activity["milkice.qq:group_1"] -= 180
-        self.mw.worker._fill_from_local_files()
-        self.assertEqual([m.target.uid for m in self.sent], ["group_1_100"])
-        self.assertEqual(self.queue.count(), 0)
-        self.assertTrue(self.mw.worker._local_files.empty())
-
-    def test_good_copy_is_dropped_when_the_chat_stays_busy(self):
-        self.mw.cfg.fill_quiet_seconds = 180
-        self.mw.process_message(
-            message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image")
-        )
-        copy = self.dir / "copy"
-        copy.write_bytes(IMAGE)
-        self.mw.worker.offer_file(IMAGE_MD5, str(copy))
-
-        with patch.dict(RetryWorker.run.__globals__, {"_LOCAL_FILE_MAX_HOLD": 0}):
-            self.mw.worker._fill_from_local_files()
-
-        self.assertFalse(copy.exists())
-        self.assertTrue(self.mw.worker._local_files.empty())
-        self.assertEqual(self.queue.count(), 1)
 
     def arrival_hit(self, text="[Image download failed]"):
         self.mw.cfg.sync_attempt_on_arrival = True
@@ -291,7 +265,7 @@ class MiddlewareFillTests(unittest.TestCase):
                         deliver()
 
                     fill = self.sent.pop()
-                    self.assertEqual(fill.target.uid, "group_1_100")
+                    self.assertEqual(fill.uid, "group_1_100")
                     self.assertEqual(fill.vendor_specific.get(STICKER_MARK, False), marked)
 
     def test_row_queued_before_the_sticker_column_is_filled_unmarked(self):
@@ -391,6 +365,71 @@ class MiddlewareFillTests(unittest.TestCase):
         self.assertTrue(edit.edit and edit.edit_media)
         self.assertIsNone(getattr(edit, "target", None))
 
+    def fill_of_a_logged_message(self, before, after, kind="text"):
+        """What the master is sent for a failure whose log entries are
+        `before`, and `after` once the edit went out."""
+        logged, sent = [before], []
+
+        def send(msg):
+            sent.append((msg, msg.file.read()))
+            msg.file.close()  # as ETM does
+            logged[0] = after
+
+        db = types.SimpleNamespace(get_source_message_logs=lambda chat, uid: (
+            logged[0] if (chat, uid) == ("milkice.qq group_1", "group_1_5") else []
+        ))
+        self.queue.enqueue(
+            hash_=IMAGE_MD5, msg_uid="group_1_5", chat_module_id="milkice.qq",
+            chat_uid="group_1", message_text="[Image download failed]", author_uid="alice",
+            author_name="Alice", author_alias=None, author_kind="member",
+            original_url=None, first_try_at=0, kind=kind, sticker=True,
+        )
+        [row] = self.queue.all_pending()
+        self.queue.remove(row.id)
+        with (
+            patch.object(middleware_module.coordinator, "send_message", send),
+            patch.object(middleware_module.coordinator, "master",
+                         types.SimpleNamespace(db=db, chat_manager=None)),
+            open(self.image_file(), "rb") as f,
+        ):
+            self.assertTrue(self.mw._deliver_edit(row, f))
+        return sent
+
+    def test_picture_the_edit_could_not_show_is_sent_as_a_reply(self):
+        for name, unchanged in (
+            ("single message", [logged_message("Text")]),
+            ("merged message", [logged_message("Text", [("group_1_4", {}), ("group_1_5", {})])]),
+            ("merged message that shows another picture",
+             [logged_message("Image", [("group_1_4", {}), ("group_1_5", {})])]),
+        ):
+            with self.subTest(name):
+                [(edit, _), (reply, content)] = self.fill_of_a_logged_message(unchanged, unchanged)
+
+                self.assertTrue(edit.edit)
+                self.assertFalse(getattr(reply, "edit", False))
+                self.assertEqual((reply.uid, content), ("group_1_5.fill", IMAGE))
+                self.assertIs(reply.target.chat, self.chat)
+                self.assertEqual(
+                    (reply.target.uid, reply.target.text),
+                    ("group_1_5", "[Image download failed]"),
+                )
+                self.assertTrue(reply.vendor_specific[STICKER_MARK])
+
+    def test_no_reply_when_the_edit_shows_the_picture(self):
+        merged = [("group_1_4", {}), ("group_1_5", {})]
+        part = [logged_message("Text", [("group_1_5", {PART_MARK: {"index": 0}})])]
+        for name, before, after, kind in (
+            ("single message", [logged_message("Text")], [logged_message("Image")], "text"),
+            ("merged message", [logged_message("Text", merged)],
+             [logged_message("Image", merged)], "text"),
+            ("part of a split message, changed later", part, part, "text"),
+            ("message not sent yet", [], [], "text"),
+            ("placeholder", [logged_message("Text")], [logged_message("Text")], "placeholder"),
+        ):
+            with self.subTest(name):
+                [(edit, _)] = self.fill_of_a_logged_message(before, after, kind)
+                self.assertTrue(edit.edit)
+
     def test_failure_is_asked_at_qq_by_its_unshown_address(self):
         failure = message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image")
         failure.vendor_specific = {"qq_image_url": FAILURE_WITH_LINK.partition("\n")[2]}
@@ -409,8 +448,7 @@ class MiddlewareFillTests(unittest.TestCase):
             requests[1:],
             ["https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&rkey=FRESH"],
         )
-        [reply] = self.sent
-        self.assertEqual((reply.target.uid, reply.target.text), ("group_1_100", failure.text))
+        self.assertEqual([m.uid for m in self.sent], ["group_1_100"])
         self.assertEqual(self.queue.count(), 0)
 
     def failed_shop_sticker(self):

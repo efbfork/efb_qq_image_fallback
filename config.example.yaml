@@ -31,10 +31,6 @@ worker_timeout_seconds: 15.0
 # Reject fetched images larger than this (bytes). 0 disables the limit.
 max_bytes: 52428800   # 50 MiB
 
-# A recovered image that is sent as a reply waits until its QQ chat has had
-# no QQ message for this many seconds. 0 = no wait. Edits never wait.
-fill_quiet_seconds: 180
-
 # Maximum fetched payload bytes retained by one worker batch.
 worker_temp_budget_bytes: 524288000   # 500 MiB
 

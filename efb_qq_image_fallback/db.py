@@ -2,10 +2,10 @@
 
 Survives middleware restarts. One row per (chat_uid, msg_uid) pair.
 
-kind says how a recovered image is delivered: 'placeholder' rows point
-at an image message, or at the name a failed shop sticker arrived as,
-that is edited in place; 'text' rows point at a failure text, which gets
-the image as a reply.
+Every row's message is edited to show the recovered image. kind says what
+it is: 'placeholder' rows point at an image message, or at the name a
+failed shop sticker arrived as; 'text' rows point at a failure text, which
+gets the image as a reply if the edit cannot show it.
 sticker is 1 if QQ marked the picture as a sticker.
 """
 from __future__ import annotations

@@ -19,15 +19,17 @@ every QQ image the bridge receives to that server.
    image arrive on time.
 4. **Miss**: the failure text is left as it is and (hash, msg-uid,
    chat) is persisted in SQLite.
-5. The image is sent later as a reply quoting the failure text, when
+5. The image is edited into the message with the failure text later, when
    either happens first:
    - the same image (same MD5) arrives fine in any chat; the middleware
-     keeps a copy of it and the worker sends it on its next poll;
+     keeps a copy of it and the worker uses it on its next poll;
    - a background retry finds it on the fallback server (default
      schedule: 5 min, 1 h, 6 h, 1 d, 3 d, 7 d), or your uploader calls
      the optional local refresh API.
+   If the message cannot show the image (see Limitations), it is sent as
+   a reply quoting the failure text instead.
    Queue rows from older versions point at a grey placeholder image;
-   those are still edited in place (`edit=True, edit_media=True`).
+   those are edited in the same way (`edit=True, edit_media=True`).
    A shop sticker that failed arrives as a text with its name and, in
    `vendor_specific["qq_image_url"]`, its address on `gxh.vip.qq.com`.
    It is retried on the same schedule from that address, never from the
@@ -165,8 +167,8 @@ unchanged.
 The Telegram `file_id` is not kept here; ETM's `msglog` has it. Look up
 the row with `slave_origin_uid = 'milkice.qq <chat_uid>'` and
 `slave_message_id = <msg_uid>`; its `file_id` column is the copy
-Telegram holds. An image that was filled later has its own row with
-`slave_message_id = '<msg_uid>.fill'`.
+Telegram holds. An image that was filled later as a reply has its own row
+with `slave_message_id = '<msg_uid>.fill'`.
 
 Rows from other sources enter through the running middleware (never by
 opening `queue.sqlite` from a second process). With the refresh API
@@ -202,9 +204,10 @@ curl -X POST "http://127.0.0.1:8765/past-fills" \
 
 `md5`, `chat_module_id`, `chat_uid`, `msg_uid` and `kind` are required;
 `author_uid` is optional. `kind` is `placeholder` (an image message that
-is edited in place) or `text` (a failure text that gets the image as a
-reply). A message that already has a pending row is skipped, so sending
-the same rows again inserts none. At most 10000 rows per request; the
+is edited in place) or `text` (a failure text, which is edited too, or
+gets the image as a reply if its message cannot show it). A message that
+already has a pending row is skipped, so sending the same rows again
+inserts none. At most 10000 rows per request; the
 answer is `{"ok": true, "received": n, "inserted": m}`. The import
 token is required, as for `/identifiers`.
 
@@ -219,17 +222,9 @@ their name since. Without it the fill shows the sender's current name in
 the group, or the QQ number if they have left. Leave it out for private
 chats and for your own messages.
 
-For imported and live rows alike, an image that is edited into its
-message is sent as soon as it is found. The middleware does not limit how
-fast these edits go out, because ETM already keeps to Telegram's limits
-for each bot and chat.
-
-An image that is sent as a reply waits until its QQ chat has had no QQ
-message for `fill_quiet_seconds` (default 180; 0 turns the wait off). A
-reply whose chat is busy is pushed back without counting as a failed
-attempt. The copy of a later good arrival is kept until such a chat is
-quiet, for at most an hour. The activity is tracked in memory, so after a
-restart every chat counts as quiet.
+For imported and live rows alike, an image is sent as soon as it is
+found. The middleware does not limit how fast this goes, because ETM
+already keeps to Telegram's limits for each bot and chat.
 
 ## Runtime data
 
@@ -252,9 +247,14 @@ sqlite3 ~/.ehforwarderbot/profiles/default/qqimg.fallback/queue.sqlite \
 
 ## Limitations
 
-- **Recovered images are replies**. A text message cannot be turned into
-  an image, so the real image is a new message replying to the failure
-  text. The master must support replies to slave messages (ETM does).
+- **Some recovered images are replies**. ETM turns a Telegram message with
+  a failure text into the image, with the whole text as its caption. It
+  leaves the text as it is if the message shows an image already (several
+  QQ messages merged into one Telegram message, of which one is an image
+  or was filled before) or if Telegram refuses the edit, for example
+  because the text is longer than a caption may be. The middleware looks
+  this up in ETM's message log and then sends the image as a new message
+  replying to the failure text.
 - **Hash must be extractable**. The slave's `<md5>.image` filename is
   used first; otherwise the hash is taken from the URL of the failed
   image. gchatpic_new, offpic_new, and bare-hex URLs all work. NT-new URLs
@@ -285,7 +285,7 @@ Common causes: (1) server URL wrong or server down, (2) hash not on the
 server yet (nobody has uploaded this image), (3) the slave does not put
 the MD5 in the failure message's filename.
 
-**Replies never arrive at master**: the worker log will show
-`delivered reply ...` on success. If it's showing that but the master
-isn't reflecting it, the master's edit plumbing is the issue, not this
-middleware's.
+**Images never arrive at master**: the worker log will show
+`delivered edit ...` or `delivered reply ...` on success. If it's showing
+that but the master isn't reflecting it, the master's edit plumbing is the
+issue, not this middleware's.
