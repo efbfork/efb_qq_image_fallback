@@ -84,17 +84,31 @@ def message(type_, text="", filename=None, path=None, uid="group_1_100"):
     return msg
 
 
-def logged_message(msg_type, children=()):
+def logged_message(msg_type, children=(), caption=False, filled=False):
     """ETM's log entry of a Telegram message. children are the texts of a
-    merged one: (message uid, vendor_specific)."""
+    merged one: (message uid, vendor_specific). caption: they are the caption
+    of its one picture. filled: an edit made this text a picture."""
     vendors = dict(children)
     return types.SimpleNamespace(
-        master_msg_id="1.2", msg_type=msg_type,
-        aggregate={"children": [{"source_id": uid} for uid in vendors]} if vendors else None,
+        master_msg_id="1.2", master_message_thread_id=None, msg_type=msg_type, filled=filled,
+        aggregate={"children": [{"source_id": uid} for uid in vendors], "caption": caption}
+        if vendors else None,
         build_source_member=lambda member, _: types.SimpleNamespace(
             type=MsgType.Text, vendor_specific=vendors[member["source_id"]]
         ),
     )
+
+
+class FakeLiveAggregation:
+    """ETM's queued changes of Telegram messages: row id -> held or not."""
+
+    def __init__(self, rows=(), container_tails=(), streams=()):
+        self.rows = dict(rows)
+        self.container_tails = dict(container_tails)
+        self.streams = dict(streams)
+        self.queue = types.SimpleNamespace(
+            contains=self.rows.__contains__, held=lambda id_: self.rows.get(id_, False)
+        )
 
 
 class MiddlewareFillTests(unittest.TestCase):
@@ -365,9 +379,10 @@ class MiddlewareFillTests(unittest.TestCase):
         self.assertTrue(edit.edit and edit.edit_media)
         self.assertIsNone(getattr(edit, "target", None))
 
-    def fill_of_a_logged_message(self, before, after, kind="text"):
+    def fill_of_a_logged_message(self, before, after, kind="text", live=None, wait=None):
         """What the master is sent for a failure whose log entries are
-        `before`, and `after` once the edit went out."""
+        `before`, and `after` once the edit went out. `wait` stands in for
+        the pause between two looks at ETM's queue, `live`."""
         logged, sent = [before], []
 
         def send(msg):
@@ -378,6 +393,7 @@ class MiddlewareFillTests(unittest.TestCase):
         db = types.SimpleNamespace(get_source_message_logs=lambda chat, uid: (
             logged[0] if (chat, uid) == ("milkice.qq group_1", "group_1_5") else []
         ))
+        bot_manager = types.SimpleNamespace(live_aggregation=live or FakeLiveAggregation())
         self.queue.enqueue(
             hash_=IMAGE_MD5, msg_uid="group_1_5", chat_module_id="milkice.qq",
             chat_uid="group_1", message_text="[Image download failed]", author_uid="alice",
@@ -389,21 +405,28 @@ class MiddlewareFillTests(unittest.TestCase):
         with (
             patch.object(middleware_module.coordinator, "send_message", send),
             patch.object(middleware_module.coordinator, "master",
-                         types.SimpleNamespace(db=db, chat_manager=None)),
+                         types.SimpleNamespace(db=db, chat_manager=None, bot_manager=bot_manager)),
+            patch.object(self.mw._stopping, "wait", lambda _: wait(logged)),
             open(self.image_file(), "rb") as f,
         ):
-            self.assertTrue(self.mw._deliver_edit(row, f))
+            self.assertEqual(self.mw._deliver_edit(row, f), bool(sent))
         return sent
 
     def test_picture_the_edit_could_not_show_is_sent_as_a_reply(self):
-        for name, unchanged in (
-            ("single message", [logged_message("Text")]),
-            ("merged message", [logged_message("Text", [("group_1_4", {}), ("group_1_5", {})])]),
-            ("merged message that shows another picture",
-             [logged_message("Image", [("group_1_4", {}), ("group_1_5", {})])]),
+        merged = [("group_1_4", {}), ("group_1_5", {})]
+        text = [logged_message("Text", merged)]
+        captioned = [logged_message("Image", merged, caption=True)]
+        filled = [logged_message("Image", merged, caption=True, filled=True)]
+        for name, before, after in (
+            ("single message", [logged_message("Text")], [logged_message("Text")]),
+            ("merged message", text, text),
+            ("merged message that shows one picture", captioned, captioned),
+            ("merged message that got its picture from another edit", filled, filled),
+            ("merged message that another edit changes meanwhile", text, captioned),
+            ("message that is gone from the log", text, []),
         ):
             with self.subTest(name):
-                [(edit, _), (reply, content)] = self.fill_of_a_logged_message(unchanged, unchanged)
+                [(edit, _), (reply, content)] = self.fill_of_a_logged_message(before, after)
 
                 self.assertTrue(edit.edit)
                 self.assertFalse(getattr(reply, "edit", False))
@@ -418,17 +441,54 @@ class MiddlewareFillTests(unittest.TestCase):
     def test_no_reply_when_the_edit_shows_the_picture(self):
         merged = [("group_1_4", {}), ("group_1_5", {})]
         part = [logged_message("Text", [("group_1_5", {PART_MARK: {"index": 0}})])]
+        several = [logged_message("Image", merged)]
         for name, before, after, kind in (
-            ("single message", [logged_message("Text")], [logged_message("Image")], "text"),
+            ("single message", [logged_message("Text")],
+             [logged_message("Image", filled=True)], "text"),
             ("merged message", [logged_message("Text", merged)],
-             [logged_message("Image", merged)], "text"),
+             [logged_message("Image", merged, caption=True, filled=True)], "text"),
             ("part of a split message, changed later", part, part, "text"),
+            ("message with several pictures, changed later", several, several, "text"),
             ("message not sent yet", [], [], "text"),
             ("placeholder", [logged_message("Text")], [logged_message("Text")], "placeholder"),
         ):
             with self.subTest(name):
                 [(edit, _)] = self.fill_of_a_logged_message(before, after, kind)
                 self.assertTrue(edit.edit)
+
+    def test_fill_waits_for_the_queued_changes_of_its_message(self):
+        merged = [("group_1_4", {}), ("group_1_5", {})]
+        text = [logged_message("Text", merged)]
+        captioned = [logged_message("Image", merged, caption=True)]
+        stream = types.SimpleNamespace(base={"message_id": 2}, tail=7)
+        for name, queued in (
+            ("another picture", {"container_tails": {"1.2": 7}}),
+            ("a new text", {"streams": {("milkice.qq group_1", 1, None): stream}}),
+        ):
+            with self.subTest(name):
+                live = FakeLiveAggregation(rows={7: False}, **queued)
+
+                def sent_by_etm(logged, live=live):
+                    logged[0] = captioned
+                    live.rows.clear()
+
+                # The fill goes by the log as it is after the wait.
+                sent = self.fill_of_a_logged_message(text, captioned, live=live, wait=sent_by_etm)
+                self.assertEqual(live.rows, {})
+                self.assertEqual([msg.uid for msg, _ in sent], ["group_1_5", "group_1_5.fill"])
+
+    def test_fill_is_tried_again_later_if_the_queued_change_stays(self):
+        live = FakeLiveAggregation(rows={7: False}, container_tails={"1.2": 7})
+        with patch.object(middleware_module, "_QUEUED_CHANGE_WAIT", 0):
+            sent = self.fill_of_a_logged_message([logged_message("Text")], [], live=live)
+        self.assertEqual(sent, [])
+
+    def test_fill_does_not_wait_for_a_change_that_etm_holds_back(self):
+        live = FakeLiveAggregation(rows={7: True}, container_tails={"1.2": 7})
+        sent = self.fill_of_a_logged_message(
+            [logged_message("Text")], [logged_message("Image", filled=True)], live=live
+        )
+        self.assertEqual(len(sent), 1)
 
     def test_failure_is_asked_at_qq_by_its_unshown_address(self):
         failure = message(MsgType.Text, "[Image download failed]", filename=f"{IMAGE_MD5}.image")

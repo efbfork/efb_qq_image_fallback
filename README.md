@@ -27,7 +27,9 @@ every QQ image the bridge receives to that server.
      schedule: 5 min, 1 h, 6 h, 1 d, 3 d, 7 d), or your uploader calls
      the optional local refresh API.
    If the message cannot show the image (see Limitations), it is sent as
-   a reply quoting the failure text instead.
+   a reply quoting the failure text instead. While ETM still has an unsent
+   change of the same message, the image waits for up to a minute, and
+   then for the next retry.
    Queue rows from older versions point at a grey placeholder image;
    those are edited in the same way (`edit=True, edit_media=True`).
    A shop sticker that failed arrives as a text with its name and, in
@@ -249,12 +251,14 @@ sqlite3 ~/.ehforwarderbot/profiles/default/qqimg.fallback/queue.sqlite \
 
 - **Some recovered images are replies**. ETM turns a Telegram message with
   a failure text into the image, with the whole text as its caption. It
-  leaves the text as it is if the message shows an image already (several
-  QQ messages merged into one Telegram message, of which one is an image
-  or was filled before) or if Telegram refuses the edit, for example
-  because the text is longer than a caption may be. The middleware looks
-  this up in ETM's message log and then sends the image as a new message
-  replying to the failure text.
+  leaves the text as it is if the message shows exactly one image already
+  (several QQ messages merged into one Telegram message, of which one is
+  an image or was filled before), as a caption belongs to one image. A
+  message that shows several images takes further ones. ETM also leaves
+  the text if Telegram refuses the edit, for example because the text is
+  longer than a caption may be. The middleware looks this up in ETM's
+  message log and then sends the image as a new message replying to the
+  failure text.
 - **Hash must be extractable**. The slave's `<md5>.image` filename is
   used first; otherwise the hash is taken from the URL of the failed
   image. gchatpic_new, offpic_new, and bare-hex URLs all work. NT-new URLs

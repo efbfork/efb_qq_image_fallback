@@ -71,6 +71,10 @@ _PART_MARK = "blueset.telegram.message_part"
 
 _PAST_FILL_KINDS = ("placeholder", "text")
 
+# Longest wait, in seconds, for ETM to send the changes it has queued for a
+# message.
+_QUEUED_CHANGE_WAIT = 60
+
 
 class QQImageFallbackMiddleware(Middleware):
     middleware_id = "qqimg.fallback"
@@ -650,6 +654,11 @@ class QQImageFallbackMiddleware(Middleware):
                 )
                 return False
 
+            if row.kind == "text" and not self._wait_for_queued_changes(row):
+                log.info("the message of msg=%s has unsent changes; will retry later",
+                         row.msg_uid)
+                return False
+
             author = _resolve_author(chat, row)
             edit = _image_message(row, chat, author, fresh_file)
             edit.uid = row.msg_uid
@@ -657,9 +666,13 @@ class QQImageFallbackMiddleware(Middleware):
             edit.edit_media = True
             with _given_name_shown(row, author):
                 texts = _telegram_texts(row) if row.kind == "text" else []
+                to_fill = {text.master_msg_id for text in texts if not text.filled}
                 coordinator.send_message(edit)
-                # ETM does not say when it leaves a text as it is.
-                unfilled = bool(texts) and _telegram_texts(row) == texts
+                # ETM does not say when it leaves a text as it is, but marks
+                # the log entry of one that it filled.
+                unfilled = bool(texts) and not any(
+                    entry.filled and entry.master_msg_id in to_fill for entry in _telegram_log(row)
+                )
                 if unfilled:
                     target = Message()
                     target.chat = chat
@@ -681,6 +694,18 @@ class QQImageFallbackMiddleware(Middleware):
         except Exception:
             log.exception("edit delivery failed for row %s", row.id)
             return False
+
+    def _wait_for_queued_changes(self, row: PendingRow) -> bool:
+        """ETM fills a text at once, working from its message log. That would
+        undo a change of the same Telegram message that is still in its queue,
+        such as another image, so wait until such changes are sent. Returns
+        False if one is still there at the end."""
+        end = time.monotonic() + _QUEUED_CHANGE_WAIT
+        while any(_has_queued_change(row, entry) for entry in _telegram_texts(row)):
+            if self._should_stop() or time.monotonic() >= end:
+                return False
+            self._stopping.wait(0.2)
+        return True
 
 
 # --- helpers ----------------------------------------------------------
@@ -864,25 +889,49 @@ def _image_message(row: PendingRow, chat, author, file) -> Message:
     return message
 
 
-def _telegram_texts(row: PendingRow) -> list[tuple[str, str]]:
-    """The Telegram messages that hold this failure text, as ETM logged them,
-    each with its type, which changes when an edit makes it a picture. Two
-    have no entry, as ETM fills them without fail: a text it has not sent
-    yet, and a part of a QQ message that was split."""
+def _telegram_log(row: PendingRow) -> list:
+    """ETM's log entries of the Telegram messages that hold this QQ message."""
     db = getattr(coordinator.master, "db", None)
     if db is None:
         return []
+    return db.get_source_message_logs(f"{row.chat_module_id} {row.chat_uid}", row.msg_uid)
+
+
+def _telegram_texts(row: PendingRow) -> list:
+    """The log entries of this failure text that ETM either fills at once or
+    leaves as they are. It queues the edit instead for a text it has not sent
+    yet, a part of a QQ message that was split, and a message with room for
+    several images."""
     texts = []
-    for entry in db.get_source_message_logs(f"{row.chat_module_id} {row.chat_uid}", row.msg_uid):
+    for entry in _telegram_log(row):
         if entry.aggregate:  # several QQ messages in one
             member = next(m for m in entry.aggregate["children"] if m["source_id"] == row.msg_uid)
             source = entry.build_source_member(member, coordinator.master.chat_manager)
-            holds = source.type == MsgType.Text and not (source.vendor_specific or {}).get(_PART_MARK)
+            # A caption belongs to exactly one image.
+            holds = (
+                source.type == MsgType.Text
+                and not (source.vendor_specific or {}).get(_PART_MARK)
+                and (entry.msg_type == MsgType.Text.name or entry.aggregate.get("caption"))
+            )
         else:
             holds = entry.msg_type == MsgType.Text.name
         if holds:
-            texts.append((entry.master_msg_id, entry.msg_type))
+            texts.append(entry)
     return texts
+
+
+def _has_queued_change(row: PendingRow, entry) -> bool:
+    """Whether ETM is still going to change the Telegram message of this entry."""
+    live = coordinator.master.bot_manager.live_aggregation
+    chat_id, message_id = map(int, entry.master_msg_id.rsplit(".", 1))
+    queued = [live.container_tails.get(entry.master_msg_id)]
+    stream = live.streams.get(
+        (f"{row.chat_module_id} {row.chat_uid}", chat_id, entry.master_message_thread_id)
+    )
+    base = stream and stream.base
+    if base and base["message_id"] == message_id:
+        queued.append(stream.tail)  # new texts that are to join the message
+    return any(live.queue.contains(id_) and not live.queue.held(id_) for id_ in queued)
 
 
 def _author_info(author) -> tuple[Optional[str], Optional[str], Optional[str], str]:
