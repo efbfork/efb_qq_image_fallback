@@ -14,7 +14,6 @@ import queue
 import shutil
 import tempfile
 import threading
-import time
 from pathlib import Path
 from typing import Callable
 
@@ -30,8 +29,6 @@ log = logging.getLogger(__name__)
 _QUEUE_SIZE = 1000
 # After a failed upload the server is left alone for this long.
 _RETRY_SECONDS = 300
-# An image whose upload still fails this long after its arrival is dropped.
-_GIVE_UP_SECONDS = 7 * 24 * 60 * 60
 # Added to the file name of an image before it is sent. If that is cut off,
 # the server may keep a piece of it, which HEAD cannot tell from the image.
 _BEGUN = ".begun"
@@ -122,16 +119,14 @@ class Uploader(threading.Thread):
                     except queue.Empty:
                         continue
                     try:
-                        arrived = path.stat().st_mtime
                         if self._must_send(client, path):
                             path = path.rename(path.with_suffix(_BEGUN))
                             self._put(client, path)
                     except httpx.HTTPError as e:
                         log.info("upload failed for hash=%s: %s", path.stem, e)
-                        if time.time() - arrived < _GIVE_UP_SECONDS:
-                            self._jobs.put(path)
-                            self._stop_event.wait(_RETRY_SECONDS)
-                            continue
+                        self._jobs.put(path)
+                        self._stop_event.wait(_RETRY_SECONDS)
+                        continue
                     except Exception:
                         log.exception("upload failed for hash=%s", path.stem)
                     unlink_quietly(path)
