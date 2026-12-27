@@ -109,8 +109,8 @@ holds either the bare password or a line `QQIMG_WEBDAV_PASSWORD=...`;
 without it the `QQIMG_WEBDAV_PASSWORD` environment variable is used.
 Images wait for their upload as files in the middleware's `uploads` folder,
 also through a restart. At most 1000 wait; beyond that, new images are not
-uploaded. After a failed upload the next one is tried 5 minutes later; an
-image whose upload still fails a week after it arrived is dropped.
+uploaded. After a failed upload the next one is tried 5 minutes later; the
+image that failed is tried again until its upload works.
 
 ### Local refresh API
 

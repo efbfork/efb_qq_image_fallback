@@ -682,16 +682,15 @@ class UploaderTests(unittest.TestCase):
 
         self.assert_stored_once(*images)
 
-    def test_failed_upload_is_tried_again_unless_the_image_is_a_week_old(self):
-        old, new = IMAGE + b"old", IMAGE + b"new"
-        self.submit(*((hashlib.md5(data).hexdigest(), data) for data in (old, new)))
-        os.utime(self.waiting / hashlib.md5(old).hexdigest(), (0, 0))
-        FakeWebDAV.refusals = 2
+    def test_failed_upload_is_tried_again_however_old_the_image_is(self):
+        self.submit((IMAGE_MD5, IMAGE))
+        os.utime(self.waiting / IMAGE_MD5, (0, 0))
+        FakeWebDAV.refusals = 1
 
         with patch.object(upload_module, "_RETRY_SECONDS", 0):
             self.upload_all()
 
-        self.assert_stored_once(new)
+        self.assert_stored_once(IMAGE)
 
     def test_images_left_by_the_last_run_count_towards_the_limit(self):
         with patch.object(upload_module, "_QUEUE_SIZE", 2):
