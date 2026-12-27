@@ -466,7 +466,7 @@ class QQImageFallbackMiddleware(Middleware):
         Errors are logged; the message goes on regardless."""
         try:
             appid, fileid = (nt_ids_of_url(url) if url else None) or ("", "")
-            self.queue.add_sightings([{
+            self.queue.add_sighting({
                 "md5": hash_,
                 "appid": appid,
                 "fileid": fileid,
@@ -474,7 +474,7 @@ class QQImageFallbackMiddleware(Middleware):
                 "chat_module_id": str(getattr(message.chat, "module_id", "") or ""),
                 "chat_uid": str(message.chat.uid),
                 "msg_uid": str(message.uid),
-            }])
+            })
         except Exception:
             log.exception("recording image identifiers failed; passing message on")
 
