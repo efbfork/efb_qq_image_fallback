@@ -488,6 +488,7 @@ class FakeWebDAV(BaseHTTPRequestHandler):
     files: ClassVar[dict] = {}
     collections: ClassVar[set] = set()
     stored: ClassVar[list] = []  # the path of each whole file that came in
+    asked = 0  # how many times it was asked whether it has a file
     refusals = 0  # how many requests are still refused
     cut = None  # an event: set once a piece of the next upload is in, which then gets no answer
     auth = "Basic " + __import__("base64").b64encode(b"u:p").decode()
@@ -504,6 +505,7 @@ class FakeWebDAV(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_HEAD(self):
+        FakeWebDAV.asked += 1
         if FakeWebDAV.refusals:
             FakeWebDAV.refusals -= 1
             self._reply(503)
@@ -551,6 +553,7 @@ class UploaderTests(unittest.TestCase):
         FakeWebDAV.files = {}
         FakeWebDAV.collections = set()
         FakeWebDAV.stored = []
+        FakeWebDAV.asked = 0
         FakeWebDAV.refusals = 0
         FakeWebDAV.cut = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeWebDAV)
@@ -608,8 +611,6 @@ class UploaderTests(unittest.TestCase):
 
         key = f"/dav/qqimg/{IMAGE_MD5[:2]}/{IMAGE_MD5[2:4]}/{IMAGE_MD5}"
         self.assertEqual(FakeWebDAV.files, {key: IMAGE})
-        self.assertEqual(self.uploader.counts,
-                         {"received": 1, "stored": 1, "skipped": 0, "failed": 0})
 
     def test_present_image_is_skipped_and_wrong_content_is_not_stored(self):
         key = f"/dav/qqimg/{IMAGE_MD5[:2]}/{IMAGE_MD5[2:4]}/{IMAGE_MD5}"
@@ -618,8 +619,16 @@ class UploaderTests(unittest.TestCase):
         self.run_uploads((IMAGE_MD5, IMAGE), ("0" * 32, b"not this md5"))
 
         self.assertEqual(FakeWebDAV.files, {key: b"already there"})
-        self.assertEqual(self.uploader.counts,
-                         {"received": 2, "stored": 0, "skipped": 1, "failed": 1})
+
+    def test_repeated_image_is_stored_once_and_costs_one_question(self):
+        self.submit((IMAGE_MD5, IMAGE), (IMAGE_MD5, IMAGE))
+        self.assertEqual(self.uploader._jobs.qsize(), 1)
+        self.upload_all()
+        self.uploader = self.new_uploader()
+        self.run_uploads((IMAGE_MD5, IMAGE))
+
+        self.assert_stored_once(IMAGE)
+        self.assertEqual(FakeWebDAV.asked, 2)
 
     def test_images_waiting_at_a_stop_are_stored_after_the_next_start(self):
         self.cfg.upload_password_file = str(Path(self.tmp.name) / "password")
@@ -683,8 +692,6 @@ class UploaderTests(unittest.TestCase):
             self.upload_all()
 
         self.assert_stored_once(new)
-        self.assertEqual(self.uploader.counts,
-                         {"received": 2, "stored": 1, "skipped": 0, "failed": 1})
 
     def test_images_left_by_the_last_run_count_towards_the_limit(self):
         with patch.object(upload_module, "_QUEUE_SIZE", 2):
@@ -693,8 +700,6 @@ class UploaderTests(unittest.TestCase):
             self.submit(("0" * 32, b"0"), ("2" * 32, b"2"))
 
         self.assertEqual(sorted(os.listdir(self.waiting)), ["0" * 32, "1" * 32])
-        self.assertEqual(self.uploader.counts,
-                         {"received": 2, "stored": 0, "skipped": 1, "failed": 1})
 
 
 class UploadPasswordTests(unittest.TestCase):

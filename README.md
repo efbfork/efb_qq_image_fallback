@@ -39,12 +39,11 @@ If uploads are configured, every QQ image that arrives fine is also
 copied and queued for upload in a background thread: HEAD on the public
 URL first (skip if present), then a WebDAV PUT, creating the two parent
 collections with MKCOL when the server answers 409. Images whose content
-MD5 does not match the name are not uploaded. Counts of received,
-stored, skipped and failed uploads are logged every 15 minutes.
+MD5 does not match the name are not uploaded.
 
 EFB prints only errors unless started with `-v`; this middleware also
-prints its own INFO and WARNING lines to stderr (the service journal):
-each delivered fill and the upload counts above.
+prints its own INFO and WARNING lines to stderr (the service journal),
+for example each delivered fill.
 
 ## Dependencies
 
@@ -110,9 +109,8 @@ holds either the bare password or a line `QQIMG_WEBDAV_PASSWORD=...`;
 without it the `QQIMG_WEBDAV_PASSWORD` environment variable is used.
 Images wait for their upload as files in the middleware's `uploads` folder,
 also through a restart. At most 1000 wait; beyond that, new images are not
-uploaded (counted as failed). After a failed upload the next one is tried
-5 minutes later; an image whose upload still fails a week after it arrived
-is dropped and counted as failed.
+uploaded. After a failed upload the next one is tried 5 minutes later; an
+image whose upload still fails a week after it arrived is dropped.
 
 ### Local refresh API
 
