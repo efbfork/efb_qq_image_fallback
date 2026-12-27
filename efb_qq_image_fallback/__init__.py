@@ -16,7 +16,6 @@ import logging
 import re
 import sys
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
@@ -28,7 +27,7 @@ from ehforwarderbot.types import InstanceID, ModuleID
 from ehforwarderbot.utils import get_config_path, get_data_path
 
 from .config import Config
-from .db import PendingRow, Queue, Sighting
+from .db import PendingRow, Queue
 from .fetch import (
     build_url,
     close_and_unlink,
@@ -76,8 +75,7 @@ class QQImageFallbackMiddleware(Middleware):
         cfg_path = get_config_path(self.middleware_id)
         self.cfg = Config.load(cfg_path)
 
-        db_path = get_data_path(self.middleware_id) / "queue.sqlite"
-        self.queue = Queue(db_path)
+        self.queue = Queue()
 
         self.worker: Optional[RetryWorker] = None
         self.uploader: Uploader | None = None
@@ -85,7 +83,6 @@ class QQImageFallbackMiddleware(Middleware):
         self._start_lock = threading.Lock()
         self._stop_lock = threading.Lock()
         self._stopping = threading.Event()
-        self._queue_closed = False
         self._refresh_server: Optional[ThreadingHTTPServer] = None
         self._refresh_server_thread: Optional[threading.Thread] = None
         self._shutdown_watcher_thread: Optional[threading.Thread] = None
@@ -206,7 +203,8 @@ class QQImageFallbackMiddleware(Middleware):
         if self.cfg.upload_user and not password:
             log.warning("upload_user is set but no password found; uploads disabled")
             return None
-        return Uploader(self.cfg, password, should_stop=self._should_stop)
+        folder = get_data_path(self.middleware_id) / "uploads"
+        return Uploader(self.cfg, password, folder, should_stop=self._should_stop)
 
     def stop_polling(self) -> None:
         """Optional EFB hook. Not abstract on Middleware, but if the
@@ -231,20 +229,6 @@ class QQImageFallbackMiddleware(Middleware):
             _join_thread(worker, timeout=5)
             _join_thread(uploader, timeout=5)
             _join_thread(manual_refresh_thread, timeout=5)
-
-            if _threads_stopped(worker, manual_refresh_thread):
-                self._close_queue()
-            else:
-                log.warning(
-                    "qq image fallback shutdown timed out; "
-                    "leaving queue open until process exit"
-                )
-
-    def _close_queue(self) -> None:
-        if self._queue_closed:
-            return
-        self.queue.close()
-        self._queue_closed = True
 
     def _should_stop(self) -> bool:
         if self._stopping.is_set():
@@ -482,16 +466,15 @@ class QQImageFallbackMiddleware(Middleware):
         Errors are logged; the message goes on regardless."""
         try:
             appid, fileid = (nt_ids_of_url(url) if url else None) or ("", "")
-            self.queue.add_sightings([Sighting(
-                md5=hash_,
-                appid=appid,
-                fileid=fileid,
-                fileid_time=fileid_upload_time(fileid) if fileid else None,
-                chat_module_id=str(getattr(message.chat, "module_id", "") or ""),
-                chat_uid=str(message.chat.uid),
-                msg_uid=str(message.uid),
-                seen_at=time.time(),
-            )])
+            self.queue.add_sightings([{
+                "md5": hash_,
+                "appid": appid,
+                "fileid": fileid,
+                "fileid_time": fileid_upload_time(fileid) if fileid else None,
+                "chat_module_id": str(getattr(message.chat, "module_id", "") or ""),
+                "chat_uid": str(message.chat.uid),
+                "msg_uid": str(message.uid),
+            }])
         except Exception:
             log.exception("recording image identifiers failed; passing message on")
 
@@ -543,21 +526,21 @@ class QQImageFallbackMiddleware(Middleware):
 
         import time as _t
         chat_module_id = getattr(message.chat, "module_id", "") or ""
-        inserted = self.queue.enqueue(
-            hash_=hash_,
-            msg_uid=str(message.uid),
-            chat_module_id=str(chat_module_id),
-            chat_uid=str(message.chat.uid),
-            message_text=original_text,
-            author_uid=author_uid,
-            author_name=author_name,
-            author_alias=author_alias,
-            author_kind=author_kind,
-            original_url=original_url,
-            first_try_at=_t.time() + delay,
-            kind="placeholder" if shop else "text",
-            sticker=(getattr(message, "vendor_specific", None) or {}).get(_STICKER_MARK) is True,
-        )
+        inserted = self.queue.enqueue({
+            "hash": hash_,
+            "msg_uid": str(message.uid),
+            "chat_module_id": str(chat_module_id),
+            "chat_uid": str(message.chat.uid),
+            "message_text": original_text,
+            "author_uid": author_uid,
+            "author_name": author_name,
+            "author_alias": author_alias,
+            "author_kind": author_kind,
+            "original_url": original_url,
+            "next_try_at": _t.time() + delay,
+            "kind": "placeholder" if shop else "text",
+            "sticker": (getattr(message, "vendor_specific", None) or {}).get(_STICKER_MARK) is True,
+        })
         if inserted:
             log.debug(
                 "enqueued hash=%s msg=%s chat=%s first_try=+%ds",
@@ -633,8 +616,8 @@ class QQImageFallbackMiddleware(Middleware):
 
 def _show_info_logs() -> None:
     """EFB prints only ERROR and above unless started with -v. Print this
-    package's INFO and WARNING lines too (each fill, the periodic upload
-    counts); ERROR lines still come from EFB's own handler."""
+    package's INFO and WARNING lines too (each fill, for example); ERROR
+    lines still come from EFB's own handler."""
     pkg = logging.getLogger(__name__.partition(".")[0])
     if pkg.handlers or pkg.isEnabledFor(logging.INFO):
         return
@@ -660,14 +643,6 @@ def _join_thread(thread: Optional[threading.Thread], timeout: float) -> None:
         return
     if thread.is_alive():
         thread.join(timeout=timeout)
-
-
-def _threads_stopped(*threads: Optional[threading.Thread]) -> bool:
-    current = threading.current_thread()
-    return all(
-        thread is None or (thread is not current and not thread.is_alive())
-        for thread in threads
-    )
 
 
 def _extract_url_from_text(text: str) -> Optional[str]:

@@ -2,7 +2,8 @@
 name = "efb-qq-image-fallback-middleware"
 version = "0.1.0"
 description = "Recover QQ images that failed to download, via a hash-addressed fallback server."
-requires-python = ">=3.9"
+requires-python = ">=3.10"
+# Also needs efb-telegram-master (the Ovler-Young fork, see README); it is not on PyPI in that form.
 dependencies = [
     "ehforwarderbot>=2.0.0",
     "httpx>=0.24",

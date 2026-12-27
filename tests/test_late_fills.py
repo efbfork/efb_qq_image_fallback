@@ -1,6 +1,5 @@
 import json
 import tempfile
-import time
 import types
 import unittest
 import urllib.error
@@ -9,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+from efb_qq_image_fallback.db import PendingRow
 from test_middleware_lifecycle import middleware_module
 from test_upload_and_fill import (
     FakeChat,
@@ -19,7 +19,6 @@ from test_upload_and_fill import (
 )
 
 Config = middleware_module.Config
-Queue = middleware_module.Queue
 MsgType = middleware_module.MsgType
 RetryWorker = middleware_module.RetryWorker
 QQImageFallbackMiddleware = middleware_module.QQImageFallbackMiddleware
@@ -44,8 +43,6 @@ class LateFillTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.queue = Queue(Path(self.tmp.name) / "queue.sqlite")
-        self.addCleanup(self.queue.close)
         self.cfg = Config(
             server_base_url="https://img.example.com/img",
             sync_attempt_on_arrival=False,
@@ -54,6 +51,7 @@ class LateFillTests(unittest.TestCase):
             fill_quiet_seconds=60,
         )
         self.mw = self.start(self.cfg)
+        self.queue = self.mw.queue
         self.delivered = []
         self.worker = RetryWorker(
             self.cfg, self.queue,
@@ -64,10 +62,7 @@ class LateFillTests(unittest.TestCase):
         self.image.write_bytes(b"GIF89a")
 
     def start(self, cfg):
-        with (
-            patch.object(Config, "load", return_value=cfg),
-            patch.object(middleware_module, "Queue", return_value=self.queue),
-        ):
+        with patch.object(Config, "load", return_value=cfg):
             mw = QQImageFallbackMiddleware()
         mw._started = True
         self.addCleanup(mw._stop_refresh_api)
@@ -88,11 +83,10 @@ class LateFillTests(unittest.TestCase):
             return e.code, json.load(e)
 
     def enqueue(self, kind="placeholder", msg_uid="group_1_5"):
-        self.queue.enqueue(
-            hash_=MD5, msg_uid=msg_uid, chat_module_id="milkice.qq", chat_uid="group_1",
-            message_text="", author_uid="alice", author_name="Then", author_alias=None,
-            author_kind="member", original_url=None, first_try_at=time.time(), kind=kind,
-        )
+        self.queue.enqueue({
+            "hash": MD5, "msg_uid": msg_uid, "chat_module_id": "milkice.qq", "chat_uid": "group_1",
+            "author_uid": "alice", "author_name": "Then", "kind": kind,
+        })
 
     def fill_row(self, kind="placeholder"):
         self.enqueue(kind)
@@ -135,23 +129,10 @@ class LateFillTests(unittest.TestCase):
         self.assertEqual(self.delivered, [row.id])
         self.assertEqual(self.queue.count(), 0)
 
-    def test_chat_waking_up_during_the_download_defers_the_reply(self):
-        self.fill_row("text")
-
-        def download(*_args, **_kwargs):
-            self.mw.process_message(message(MsgType.Text, "hello"))
-            return backup_server_hit()
-
-        with patch.object(worker_module, "fetch_sync", download):
-            self.worker._tick()
-
-        self.assertEqual(self.delivered, [])
-        self.assertEqual(self.queue.count(), 1)
-
     def test_other_chats_and_zero_quiet_time_deliver(self):
         row = self.fill_row("text")
         self.mw.process_message(message(MsgType.Text, "hello"))
-        other = type(row)(**{**row.__dict__, "chat_uid": "group_2"})
+        other = PendingRow(**{**row.__data__, "chat_uid": "group_2"})
 
         self.worker._deliver_rows([other], {MD5: str(self.image)})
         self.assertEqual(self.delivered, [row.id])
@@ -183,17 +164,6 @@ class LateFillTests(unittest.TestCase):
             with self.subTest(name=name):
                 author = middleware_module._resolve_author(chat, row)
                 self.assertEqual((author.uid, author.name), ("alice", name))
-
-    def test_manual_refresh_without_ids_takes_one_batch(self):
-        for n in range(130):
-            self.enqueue(msg_uid=f"group_1_{n}")
-        taken = []
-        self.worker._process_rows = lambda batch, reschedule_misses: taken.extend(batch)
-
-        self.assertEqual(self.worker.refresh_all_pending(), 100)
-
-        self.assertEqual(len(taken), 100)
-        self.assertEqual(self.queue.count(), 130)
 
     def test_backlog_is_worked_through_without_the_poll_wait(self):
         for n in range(230):

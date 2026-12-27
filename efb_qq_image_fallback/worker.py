@@ -1,7 +1,7 @@
 """Background retry worker.
 
 Runs in its own thread with its own blocking HTTP client (httpx.Client
-via fetch_sync). Polls the SQLite queue, fetches fallback URLs, and
+via fetch_sync). Polls the queue, fetches fallback URLs, and
 emits edit messages via coordinator.send_message.
 """
 from __future__ import annotations
@@ -152,17 +152,23 @@ class RetryWorker(threading.Thread):
 
     def _tick(self) -> bool:
         """Process one batch of due entries. Returns whether there were any."""
+        return self._run_batch(lambda: self.queue.due(limit=_BATCH_SIZE), scheduled=True) > 0
+
+    def _run_batch(self, look_up: Callable[[], list[PendingRow]], scheduled: bool = False) -> int:
+        """Try the rows that look_up finds, unless another batch is being
+        tried. Returns how many rows there were."""
+        kind, level = ("scheduled", logging.DEBUG) if scheduled else ("manual", logging.INFO)
         if not self._refresh_lock.acquire(blocking=False):
-            log.debug("worker: refresh already running; skipping scheduled tick")
-            return False
+            log.log(level, "%s refresh skipped because another refresh is running", kind)
+            return 0
         try:
-            self._fill_from_local_files()
-            rows = self.queue.due(limit=_BATCH_SIZE)
-            if not rows:
-                return False
-            log.debug("worker: %d due entries", len(rows))
-            self._process_rows(rows, reschedule_misses=True)
-            return True
+            if scheduled:
+                self._fill_from_local_files()
+            rows = look_up()
+            if rows:
+                log.log(level, "%s refresh: %d pending entries", kind, len(rows))
+                self._process_rows(rows, reschedule_misses=scheduled)
+            return len(rows)
         finally:
             self._refresh_lock.release()
 
@@ -207,36 +213,11 @@ class RetryWorker(threading.Thread):
     def refresh_all_pending(self) -> int:
         """Immediately try the next batch of pending rows, ignoring
         next_try_at."""
-        if not self._refresh_lock.acquire(blocking=False):
-            log.info("manual refresh skipped because another refresh is running")
-            return 0
-        try:
-            rows = self.queue.all_pending(limit=_BATCH_SIZE)
-            if not rows:
-                return 0
-            log.info("manual refresh: %d pending entries", len(rows))
-            self._process_rows(rows, reschedule_misses=False)
-            return len(rows)
-        finally:
-            self._refresh_lock.release()
+        return self._run_batch(lambda: self.queue.all_pending(limit=_BATCH_SIZE))
 
     def refresh_pending_hashes(self, hashes: list[str]) -> int:
         """Immediately try pending rows whose hash was reported as uploaded."""
-        if not self._refresh_lock.acquire(blocking=False):
-            log.info("manual refresh skipped because another refresh is running")
-            return 0
-        try:
-            rows = self.queue.pending_by_hashes(hashes)
-            if not rows:
-                return 0
-            log.info(
-                "manual refresh: %d pending entries for %d uploaded ids",
-                len(rows), len(hashes),
-            )
-            self._process_rows(rows, reschedule_misses=False)
-            return len(rows)
-        finally:
-            self._refresh_lock.release()
+        return self._run_batch(lambda: self.queue.pending_by_hashes(hashes))
 
     def _process_rows(
         self, rows: list[PendingRow], reschedule_misses: bool
