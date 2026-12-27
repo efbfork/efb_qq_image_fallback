@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+from efb_qq_image_fallback.db import PendingRow, Sighting
 from test_middleware_lifecycle import middleware_module
 from test_upload_and_fill import (
     SHOP_ID,
@@ -21,7 +22,6 @@ from test_upload_and_fill import (
 )
 
 Config = middleware_module.Config
-Queue = middleware_module.Queue
 MsgType = middleware_module.MsgType
 RetryWorker = middleware_module.RetryWorker
 QQImageFallbackMiddleware = middleware_module.QQImageFallbackMiddleware
@@ -58,8 +58,6 @@ class PastFillTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.queue = Queue(Path(self.tmp.name) / "queue.sqlite")
-        self.addCleanup(self.queue.close)
         token_file = Path(self.tmp.name) / "import.token"
         token_file.write_text(TOKEN + "\n", encoding="utf-8")
         self.cfg = Config(
@@ -71,6 +69,7 @@ class PastFillTests(unittest.TestCase):
             fill_quiet_seconds=60,
         )
         self.mw = self.start(self.cfg)
+        self.queue = self.mw.queue
         self.delivered = []
         self.worker = RetryWorker(
             self.cfg, self.queue,
@@ -83,7 +82,6 @@ class PastFillTests(unittest.TestCase):
     def start(self, cfg):
         with (
             patch.object(Config, "load", return_value=cfg),
-            patch.object(middleware_module, "Queue", return_value=self.queue),
             patch.dict(os.environ),
         ):
             os.environ.pop("QQIMG_IMPORT_TOKEN", None)
@@ -107,8 +105,7 @@ class PastFillTests(unittest.TestCase):
             return e.code, json.load(e)
 
     def sightings(self):
-        sql = "SELECT COUNT(*) FROM image_sighting"
-        return self.queue._con.execute(sql).fetchone()[0]
+        return Sighting.select().count()
 
     def fill_row(self, kind="placeholder"):
         self.post({"rows": [dict(FILL, kind=kind)]})
@@ -168,12 +165,10 @@ class PastFillTests(unittest.TestCase):
         self.assertEqual(self.queue.due(), stored)
 
     def test_import_keeps_an_existing_row_for_the_message(self):
-        self.queue.enqueue(
-            hash_=MD5_B, msg_uid="group_1_5", chat_module_id="milkice.qq",
-            chat_uid="group_1", message_text="failed", author_uid=None,
-            author_name=None, author_alias=None, author_kind="member",
-            original_url=None, first_try_at=0, kind="text",
-        )
+        self.queue.enqueue({
+            "hash": MD5_B, "msg_uid": "group_1_5", "chat_module_id": "milkice.qq",
+            "chat_uid": "group_1", "message_text": "failed", "next_try_at": 0, "kind": "text",
+        })
 
         self.assertEqual(self.post({"rows": [FILL]})[1]["inserted"], 0)
 
@@ -237,7 +232,7 @@ class PastFillTests(unittest.TestCase):
     def test_other_chats_and_zero_quiet_time_deliver(self):
         row = self.fill_row("text")
         self.mw.process_message(message(MsgType.Text, "hello"))
-        other = type(row)(**{**row.__dict__, "chat_uid": "group_2"})
+        other = PendingRow(**{**row.__data__, "chat_uid": "group_2"})
 
         self.worker._deliver_rows([other], {MD5: str(self.image)})
         self.assertEqual(self.delivered, [row.id])

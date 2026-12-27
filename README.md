@@ -18,7 +18,7 @@ every QQ image the bridge receives to that server.
    `MsgType.Image` before it reaches the master. The user sees the real
    image arrive on time.
 4. **Miss**: the failure text is left as it is and (hash, msg-uid,
-   chat) is persisted in SQLite.
+   chat) is kept in ETM's database.
 5. The image is sent later as a reply quoting the failure text, when
    either happens first:
    - the same image (same MD5) arrives fine in any chat; the middleware
@@ -50,7 +50,10 @@ each delivered fill and the upload counts above.
 
 - A working EFB installation with the QQ slave (`milkice.qq` + the
   go-cqhttp sub-plugin).
-- Python 3.9+, `httpx`, `PyYAML`, `python-magic`.
+- ETM from the [Ovler-Young fork](https://github.com/Ovler-Young/efb-telegram-master) as
+  the master: this middleware's tables are in its database, PostgreSQL
+  or SQLite.
+- Python 3.10+, `httpx`, `PyYAML`, `python-magic`.
 
 ## Install
 
@@ -105,8 +108,11 @@ and must be served at `{server_base_url}/{h[:2]}/{h[2:4]}/{h}`. The
 password is never put in `config.yaml`: `upload_password_file` (mode 600)
 holds either the bare password or a line `QQIMG_WEBDAV_PASSWORD=...`;
 without it the `QQIMG_WEBDAV_PASSWORD` environment variable is used.
-Uploads wait in a bounded in-memory queue of 1000 images; when it is full,
-new images are not uploaded (counted as failed).
+Images wait for their upload as files in the middleware's `uploads` folder,
+also through a restart. At most 1000 wait; beyond that, new images are not
+uploaded (counted as failed). After a failed upload the next one is tried
+5 minutes later; an image whose upload still fails a week after it arrived
+is dropped and counted as failed.
 
 ### Local refresh API
 
@@ -125,7 +131,7 @@ curl -X POST "http://127.0.0.1:8765/refresh" \
 The endpoint returns immediately with `accepted` or `already_running`.
 The refresh itself runs in the background. `GET /refresh` and
 `POST /refresh` with an empty body try the next 100 rows of the
-SQLite pending queue (the same batch size as a scheduled tick; call it
+pending queue (the same batch size as a scheduled tick; call it
 again for more). `POST /refresh` with a JSON `ids` array only tries
 pending rows whose hash matches one of the uploaded IDs. In both cases,
 rows are grouped by hash so each hash is fetched at most once in that
@@ -154,8 +160,8 @@ import_token_file: "~/.config/qqimg-import.token"
 ### Image identifiers
 
 Every QQ image the middleware sees, whether it arrived fine or as a
-failure text, is also recorded in the `image_sighting` table of the same
-`queue.sqlite`: `md5`, `appid`, `fileid` (the NT file id, never the
+failure text, is also recorded in the `image_sighting` table of ETM's
+database: `md5`, `appid`, `fileid` (the NT file id, never the
 rkey), `fileid_time` (the upload time inside the fileid, unix seconds),
 `chat_module_id`, `chat_uid`, `msg_uid` and `seen_at`. Legacy images
 have no NT file id, so only `md5` and the message are set. The same
@@ -168,9 +174,8 @@ the row with `slave_origin_uid = 'milkice.qq <chat_uid>'` and
 Telegram holds. An image that was filled later has its own row with
 `slave_message_id = '<msg_uid>.fill'`.
 
-Rows from other sources enter through the running middleware (never by
-opening `queue.sqlite` from a second process). With the refresh API
-enabled:
+Rows from other sources enter through the running middleware. With the
+refresh API enabled:
 
 ```bash
 curl -X POST "http://127.0.0.1:8765/identifiers" \
@@ -189,9 +194,8 @@ again inserts none. The import token is required (see above).
 ### Past fills
 
 Failures from before the middleware ran can be filled in too. Rows
-enter through the running middleware (never by opening `queue.sqlite`
-from a second process) and become ordinary pending rows, delivered with
-the same retry schedule:
+enter through the running middleware and become ordinary pending rows,
+delivered with the same retry schedule:
 
 ```bash
 curl -X POST "http://127.0.0.1:8765/past-fills" \
@@ -233,22 +237,28 @@ restart every chat counts as quiet.
 
 ## Runtime data
 
-- Pending queue and image identifiers: `~/.ehforwarderbot/profiles/<profile>/qqimg.fallback/queue.sqlite`
+Images still to be uploaded are in the `uploads` folder next to
+`config.yaml`, each named after its MD5 (with `.begun` added once its upload
+has begun).
 
-The newest rows can be only in `queue.sqlite-wal` next to it, even after
-EFB has stopped, so the files belong together: copy, restore or delete
-`queue.sqlite*` as a whole, with EFB stopped.
+Both tables are in ETM's database, so a backup of that has them too:
 
-Safe to delete if you want to blow away in-flight retries (it also
-drops the recorded image identifiers). The
-middleware re-creates it on startup.
+- `image_pending`: the pending queue. Emptying it drops the in-flight
+  retries.
+- `image_sighting`: the image identifiers.
+
+The middleware creates them on startup if they are not there. Older
+versions kept them in `queue.sqlite` in the middleware's own folder.
+That file is no longer read: the rows in it have to be copied to the new
+tables, or its pending images are not sent.
 
 ## Inspecting the queue
 
-```bash
-sqlite3 ~/.ehforwarderbot/profiles/default/qqimg.fallback/queue.sqlite \
-  "SELECT hash, msg_uid, attempts, datetime(next_try_at,'unixepoch') FROM pending ORDER BY next_try_at;"
+```sql
+SELECT hash, msg_uid, attempts, to_timestamp(next_try_at) FROM image_pending ORDER BY next_try_at;
 ```
+
+In SQLite, write `datetime(next_try_at, 'unixepoch')`.
 
 ## Limitations
 

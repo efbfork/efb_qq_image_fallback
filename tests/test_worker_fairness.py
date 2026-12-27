@@ -1,78 +1,16 @@
-import importlib.util
-import sys
 import tempfile
 import threading
 import time
-import types
 import unittest
 from pathlib import Path
 
-
-PACKAGE_ROOT = Path(__file__).resolve().parents[1] / "efb_qq_image_fallback"
-pkg = types.ModuleType("efb_qq_image_fallback")
-pkg.__path__ = [str(PACKAGE_ROOT)]
-sys.modules.setdefault("efb_qq_image_fallback", pkg)
-
-if "yaml" not in sys.modules:
-    yaml_stub = types.ModuleType("yaml")
-
-    def safe_load(stream):
-        parsed = {}
-        for line in stream.read().splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or ":" not in line:
-                continue
-            key, value = line.split(":", 1)
-            value = value.strip()
-            if value.startswith(("'", '"')) and value.endswith(("'", '"')):
-                parsed[key] = value[1:-1]
-            else:
-                try:
-                    parsed[key] = int(value)
-                except ValueError:
-                    try:
-                        parsed[key] = float(value)
-                    except ValueError:
-                        parsed[key] = value
-        return parsed
-
-    yaml_stub.safe_load = safe_load
-    sys.modules["yaml"] = yaml_stub
-
-try:
-    import httpx  # noqa: F401
-except ImportError:
-    httpx_stub = types.ModuleType("httpx")
-    httpx_stub.HTTPError = Exception
-    httpx_stub.Client = object
-    httpx_stub.AsyncClient = object
-    httpx_stub.Response = object
-    sys.modules["httpx"] = httpx_stub
-
-
-def load_module(name: str):
-    module_name = f"efb_qq_image_fallback.{name}"
-    spec = importlib.util.spec_from_file_location(
-        module_name, PACKAGE_ROOT / f"{name}.py"
-    )
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-config = load_module("config")
-db = load_module("db")
-load_module("fetch")
-load_module("upload")
-worker = load_module("worker")
-
-Config = config.Config
-DEFAULT_WORKER_TEMP_BUDGET_BYTES = config.DEFAULT_WORKER_TEMP_BUDGET_BYTES
-PendingRow = db.PendingRow
-_fair_delivery_order = worker._fair_delivery_order
-_worker_temp_budget = worker._worker_temp_budget
-RetryWorker = worker.RetryWorker
+from efb_qq_image_fallback.config import DEFAULT_WORKER_TEMP_BUDGET_BYTES, Config
+from efb_qq_image_fallback.db import PendingRow
+from efb_qq_image_fallback.worker import (
+    RetryWorker,
+    _fair_delivery_order,
+    _worker_temp_budget,
+)
 
 
 def row(row_id: int, hash_: str, chat_uid: str) -> PendingRow:
