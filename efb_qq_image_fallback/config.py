@@ -19,7 +19,6 @@ log = logging.getLogger(__name__)
 DEFAULT_SCHEDULE = [300, 3600, 21600, 86400, 259200, 604800]
 DEFAULT_WORKER_TEMP_BUDGET_BYTES = 500 * 1024 * 1024
 UPLOAD_PASSWORD_ENV = "QQIMG_WEBDAV_PASSWORD"
-IMPORT_TOKEN_ENV = "QQIMG_IMPORT_TOKEN"
 
 
 @dataclass
@@ -68,22 +67,12 @@ class Config:
     # the go-cqhttp failure text format).
     slave_module_ids: list[str] = field(default_factory=list)
 
-    # Master module ID, used as Message.deliver_to at edit time.
-    # If empty, the middleware uses coordinator.master at runtime.
-    master_module_id: str = ""
-
     # Optional local endpoint for uploaders to trigger an immediate
     # refresh of all pending rows after new files arrive on the server.
     refresh_api_enabled: bool = False
     refresh_api_host: str = "127.0.0.1"
     refresh_api_port: int = 8765
     refresh_api_token: str = ""
-
-    # POST /identifiers and /past-fills are refused unless this token is
-    # set and sent. Like the upload password it is never read from this
-    # file: it comes from import_token_file (keep it mode 600) or the
-    # environment variable named by IMPORT_TOKEN_ENV.
-    import_token_file: str = ""
 
     # Upload every received QQ image to the backup server over WebDAV.
     # Files go to {upload_webdav_url}/{upload_base_path}/{h[:2]}/{h[2:4]}/{h}
@@ -113,9 +102,9 @@ class Config:
             "server_base_url", "retry_schedule_seconds", "poll_interval_seconds",
             "sync_attempt_on_arrival", "sync_timeout_seconds", "worker_timeout_seconds",
             "max_bytes", "fill_quiet_seconds", "worker_temp_budget_bytes",
-            "request_headers", "slave_module_ids", "master_module_id",
+            "request_headers", "slave_module_ids",
             "refresh_api_enabled", "refresh_api_host", "refresh_api_port",
-            "refresh_api_token", "import_token_file",
+            "refresh_api_token",
             "upload_webdav_url", "upload_base_path", "upload_user",
             "upload_password_file",
         ):
@@ -135,9 +124,6 @@ class Config:
 
     def upload_password(self) -> str:
         return _read_secret(self.upload_password_file, UPLOAD_PASSWORD_ENV)
-
-    def import_token(self) -> str:
-        return _read_secret(self.import_token_file, IMPORT_TOKEN_ENV)
 
     def next_delay(self, attempts: int) -> Optional[int]:
         """Delay (seconds) before the (attempts+1)-th try, where attempts

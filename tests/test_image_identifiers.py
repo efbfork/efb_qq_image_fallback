@@ -1,9 +1,6 @@
 import base64
 import json
-import os
 import unittest
-import urllib.error
-import urllib.request
 from unittest.mock import patch
 
 from efb_qq_image_fallback.db import PendingRow, Sighting, database
@@ -48,17 +45,11 @@ class IdentifierTests(unittest.TestCase):
         cfg = Config(
             server_base_url="https://img.example.com/img",
             sync_attempt_on_arrival=False,
-            refresh_api_enabled=True,
-            refresh_api_port=0,
         )
-        with (
-            patch.object(Config, "load", return_value=cfg),
-            patch.dict(os.environ, {"QQIMG_IMPORT_TOKEN": "s3cret"}),
-        ):
+        with patch.object(Config, "load", return_value=cfg):
             self.mw = QQImageFallbackMiddleware()
         self.queue = self.mw.queue
         self.mw._started = True
-        self.addCleanup(self.mw._stop_refresh_api)
 
     def rows(self):
         return [row[:-1] for row in Sighting.select().tuples()]  # all but the time
@@ -120,38 +111,6 @@ class IdentifierTests(unittest.TestCase):
 
         self.assertIs(out, msg)
         self.assertNotIn("SECRETRKEY", "\n".join(logs.output))
-
-    def post(self, body):
-        port = self.mw._refresh_server.server_address[1]
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/identifiers",
-            data=json.dumps(body).encode(),
-            headers={"Authorization": "Bearer s3cret"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req) as resp:
-                return resp.status, json.load(resp)
-        except urllib.error.HTTPError as e:
-            return e.code, json.load(e)
-
-    def test_import_is_idempotent_and_derives_time(self):
-        row = {"md5": MD5.upper(), "appid": "1407", "fileid": FILEID, "msg_uid": "m1"}
-
-        self.assertEqual(self.post({"rows": [row]})[1]["inserted"], 1)
-        self.assertEqual(self.post({"rows": [row]})[1]["inserted"], 0)
-
-        self.assertEqual(self.rows(), [(MD5, "1407", FILEID, UPLOAD_TIME, "", "", "m1")])
-
-    def test_import_rejects_rkey_and_bad_md5(self):
-        for bad in (
-            {"md5": MD5, "appid": "1407", "fileid": FILEID + "&rkey=SECRETRKEY"},
-            {"md5": "nothex"},
-        ):
-            status, body = self.post({"rows": [{"md5": MD5}, bad]})
-            self.assertEqual((status, body["error"]), (400, "invalid_row_1"))
-
-        self.assertEqual(self.rows(), [])
 
 
 if __name__ == "__main__":

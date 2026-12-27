@@ -15,7 +15,6 @@ from peewee import (
     DoubleField,
     IntegerField,
     TextField,
-    chunked,
 )
 
 log = logging.getLogger(__name__)
@@ -83,21 +82,14 @@ class Queue:
         message it belongs to goes on regardless. Idempotent by design.
         """
         try:
-            return _add(PendingRow, [row]) == 1
+            return _add(PendingRow, row)
         except Exception:
             log.exception("queueing hash=%s for a later fill failed", row["hash"])
             return False
 
-    def add_past_fills(self, rows: list[dict]) -> int:
-        """Store past fills as pending rows, due now, in one transaction.
-        A message that already has a row is skipped. Returns how many were
-        new."""
-        return _add(PendingRow, rows)
-
-    def add_sightings(self, rows: list[dict]) -> int:
-        """Store sightings in one transaction; ones already stored are
-        skipped. Returns how many were new."""
-        return _add(Sighting, rows)
+    def add_sighting(self, row: dict) -> None:
+        """Store a sighting, unless it is already stored."""
+        _add(Sighting, row)
 
     def due(self, limit: int = 100) -> list[PendingRow]:
         return self._rows(PendingRow.next_try_at <= time.time(), limit=limit)
@@ -136,11 +128,8 @@ class Queue:
             return PendingRow.select().count()
 
 
-def _add(model: type[BaseModel], rows: list[dict]) -> int:
-    """Insert the rows that are not there yet, in one transaction. Returns
-    how many that were."""
-    with connection_scope(database), database.atomic():
-        return sum(
-            model.insert_many(batch).on_conflict_ignore().as_rowcount().execute()
-            for batch in chunked(rows, 1000)  # SQLite takes a limited number of values at once
-        )
+def _add(model: type[BaseModel], row: dict) -> bool:
+    """Insert the row, unless it is there already. Returns whether it was
+    inserted."""
+    with connection_scope(database):
+        return model.insert(row).on_conflict_ignore().as_rowcount().execute() == 1
