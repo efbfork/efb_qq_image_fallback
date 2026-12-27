@@ -681,8 +681,8 @@ class QQImageFallbackMiddleware(Middleware):
 
 def _show_info_logs() -> None:
     """EFB prints only ERROR and above unless started with -v. Print this
-    package's INFO and WARNING lines too (each fill, the periodic upload
-    counts); ERROR lines still come from EFB's own handler."""
+    package's INFO and WARNING lines too (each fill, for example); ERROR
+    lines still come from EFB's own handler."""
     pkg = logging.getLogger(__name__.partition(".")[0])
     if pkg.handlers or pkg.isEnabledFor(logging.INFO):
         return

@@ -15,7 +15,6 @@ import shutil
 import tempfile
 import threading
 import time
-from collections import OrderedDict
 from pathlib import Path
 from typing import Callable
 
@@ -26,10 +25,6 @@ from .fetch import build_url
 
 log = logging.getLogger(__name__)
 
-# Hashes known to be on the server, so repeats (stickers, forwards) skip
-# the copy and the HEAD request.
-_KNOWN_CACHE_SIZE = 10000
-_STATS_INTERVAL_SECONDS = 900
 # Images waiting for upload (~0.6 MB each on average, so a full folder
 # takes ~0.6 GB).
 _QUEUE_SIZE = 1000
@@ -90,10 +85,6 @@ class Uploader(threading.Thread):
         for path in folder.iterdir():
             self._jobs.put(path)
         self._stop_event = threading.Event()
-        self._lock = threading.Lock()
-        self._known: OrderedDict[str, None] = OrderedDict()
-        self.counts = {"received": 0, "stored": 0, "skipped": 0, "failed": 0}
-        self._last_stats = time.monotonic()
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -106,20 +97,15 @@ class Uploader(threading.Thread):
     def submit(self, hash_: str, src_path: str) -> None:
         """Queue a received image for upload. Copies the bytes now, as the
         master closes the original file after sending it."""
-        self._count("received")
         waiting = os.listdir(self._folder)
-        if self._is_known(hash_) or any(name.startswith(hash_) for name in waiting):
-            self._count("skipped")
+        if any(name.startswith(hash_) for name in waiting):
             return
         if len(waiting) >= _QUEUE_SIZE:
-            self._count("failed")
             log.warning("upload queue full; not uploading hash=%s", hash_)
             return
         copy = copy_to_temp(src_path, self._folder)
-        if copy is None:
-            self._count("failed")
-            return
-        self._jobs.put(Path(copy).rename(self._folder / hash_))
+        if copy is not None:
+            self._jobs.put(Path(copy).rename(self._folder / hash_))
 
     # --- upload thread --------------------------------------------------
 
@@ -134,7 +120,6 @@ class Uploader(threading.Thread):
                     try:
                         path = self._jobs.get(timeout=0.5)
                     except queue.Empty:
-                        self._maybe_log_stats()
                         continue
                     try:
                         arrived = path.stat().st_mtime
@@ -147,21 +132,16 @@ class Uploader(threading.Thread):
                             self._jobs.put(path)
                             self._stop_event.wait(_RETRY_SECONDS)
                             continue
-                        self._count("failed")
                     except Exception:
-                        self._count("failed")
                         log.exception("upload failed for hash=%s", path.stem)
                     unlink_quietly(path)
-                    self._maybe_log_stats()
         finally:
-            self._log_stats()
             log.info("image uploader stopped")
 
     def _must_send(self, client: httpx.Client, path: Path) -> bool:
         """Whether the image is whole and the server does not have it."""
         hash_ = path.stem
         if file_md5(path) != hash_:
-            self._count("failed")
             log.info("not uploading hash=%s: content MD5 differs", hash_)
             return False
         if path.suffix == _BEGUN:
@@ -173,8 +153,6 @@ class Uploader(threading.Thread):
             headers=self.cfg.request_headers,
         )
         if head.status_code == 200:
-            self._remember(hash_)
-            self._count("skipped")
             return False
         if head.status_code != 404:
             raise httpx.HTTPError(f"HEAD {head.status_code}")
@@ -192,8 +170,6 @@ class Uploader(threading.Thread):
             status = client.put(url, content=data, auth=self._auth).status_code
         if status not in (200, 201, 204):
             raise httpx.HTTPError(f"PUT {status}")
-        self._remember(hash_)
-        self._count("stored")
         log.debug("uploaded hash=%s", hash_)
 
     def _url(self, rel: str) -> str:
@@ -204,36 +180,3 @@ class Uploader(threading.Thread):
         if len(rel) == 32:
             rel = f"{rel[:2]}/{rel[2:4]}/{rel}"
         return f"{base}/{rel}"
-
-    def _is_known(self, hash_: str) -> bool:
-        with self._lock:
-            if hash_ in self._known:
-                self._known.move_to_end(hash_)
-                return True
-            return False
-
-    def _remember(self, hash_: str) -> None:
-        with self._lock:
-            self._known[hash_] = None
-            self._known.move_to_end(hash_)
-            while len(self._known) > _KNOWN_CACHE_SIZE:
-                self._known.popitem(last=False)
-
-    def _count(self, key: str) -> None:
-        with self._lock:
-            self.counts[key] += 1
-
-    def _maybe_log_stats(self) -> None:
-        if time.monotonic() - self._last_stats >= _STATS_INTERVAL_SECONDS:
-            self._log_stats()
-
-    def _log_stats(self) -> None:
-        self._last_stats = time.monotonic()
-        with self._lock:
-            counts = dict(self.counts)
-        log.info(
-            "image uploads since start: received=%d stored=%d skipped=%d "
-            "failed=%d queued=%d",
-            counts["received"], counts["stored"], counts["skipped"],
-            counts["failed"], self._jobs.qsize(),
-        )
