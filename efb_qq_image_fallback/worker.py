@@ -63,7 +63,7 @@ class RetryWorker(threading.Thread):
         should_stop: Optional[StopCallback] = None,
         upload_callback: Optional[UploadCallback] = None,
         name: str = "qqimg-fallback-worker",
-    ):
+    ) -> None:
         super().__init__(name=name, daemon=True)
         self.cfg = cfg
         self.queue = queue
@@ -414,7 +414,7 @@ def _group_by_hash(rows: list[PendingRow]) -> dict[str, list[PendingRow]]:
     return by_hash
 
 
-def _fair_delivery_order(rows) -> list[PendingRow]:
+def _fair_delivery_order(rows: list[PendingRow]) -> list[PendingRow]:
     by_chat: dict[str, deque[PendingRow]] = defaultdict(deque)
     for row in sorted(rows, key=lambda r: (r.hash, r.next_try_at, r.id)):
         by_chat[_chat_key(row)].append(row)

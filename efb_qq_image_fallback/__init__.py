@@ -22,6 +22,7 @@ from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
 from ehforwarderbot import Message, MsgType, Status, coordinator
+from ehforwarderbot.chat import Chat, ChatMember
 from ehforwarderbot.middleware import Middleware
 from ehforwarderbot.types import ChatID, InstanceID, MessageID, ModuleID
 from ehforwarderbot.utils import get_config_path, get_data_path
@@ -68,7 +69,7 @@ class QQImageFallbackMiddleware(Middleware):
     middleware_name = "QQ Image Fallback Middleware"
     __version__ = __version__
 
-    def __init__(self, instance_id: Optional[InstanceID] = None):
+    def __init__(self, instance_id: Optional[InstanceID] = None) -> None:
         super().__init__(instance_id)
         _show_info_logs()
 
@@ -674,7 +675,7 @@ def _attach_image(message: Message, file, filename_stem: str = "qqfallback") -> 
         message.type = MsgType.Animation
 
 
-def _author_info(author) -> tuple[Optional[str], Optional[str], Optional[str], str]:
+def _author_info(author: ChatMember) -> tuple[Optional[str], Optional[str], Optional[str], str]:
     kind = "member"
     try:
         from ehforwarderbot.chat import SelfChatMember, SystemChatMember
@@ -686,8 +687,9 @@ def _author_info(author) -> tuple[Optional[str], Optional[str], Optional[str], s
         pass
 
     uid = getattr(author, "uid", None)
-    name = getattr(author, "name", None)
-    alias = getattr(author, "alias", None)
+    # EFB says these are text, but a channel may set anything: they are converted before they are stored.
+    name: object = getattr(author, "name", None)
+    alias: object = getattr(author, "alias", None)
     return (
         str(uid) if uid else None,
         str(name) if name else None,
@@ -696,10 +698,10 @@ def _author_info(author) -> tuple[Optional[str], Optional[str], Optional[str], s
     )
 
 
-def _resolve_author(chat, row: PendingRow):
+def _resolve_author(chat: Chat, row: PendingRow):
     if row.author_uid:
         try:
-            return chat.get_member(row.author_uid)
+            return chat.get_member(ChatID(row.author_uid))
         except KeyError:
             pass
 
@@ -710,8 +712,8 @@ def _resolve_author(chat, row: PendingRow):
                 return chat.self
             return chat.add_self()
         if row.author_kind == "system":
-            return chat.add_system_member(name=name, alias=alias, uid=row.author_uid)
-        return chat.add_member(name=name, alias=alias, uid=row.author_uid)
+            return chat.add_system_member(name=name, alias=alias, uid=ChatID(row.author_uid))
+        return chat.add_member(name=name, alias=alias, uid=ChatID(row.author_uid))
 
     return _best_effort_author(chat)
 

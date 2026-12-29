@@ -70,7 +70,7 @@ class Uploader(threading.Thread):
         folder: Path,
         should_stop: Callable[[], bool],
         name: str = "qqimg-fallback-uploader",
-    ):
+    ) -> None:
         super().__init__(name=name, daemon=True)
         self.cfg = cfg
         self._auth = (cfg.upload_user, password) if cfg.upload_user else httpx.USE_CLIENT_DEFAULT
