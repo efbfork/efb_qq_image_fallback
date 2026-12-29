@@ -60,7 +60,7 @@ class Config:
     worker_temp_budget_bytes: int = DEFAULT_WORKER_TEMP_BUDGET_BYTES
 
     # HTTP headers to attach to the fallback request, e.g. for basic auth.
-    request_headers: dict = field(default_factory=dict)
+    request_headers: dict[str, str] = field(default_factory=dict)
 
     # Restrict processing to these slave channel module IDs.
     # Empty list = process any slave (but the marker check still requires
@@ -137,7 +137,7 @@ class Config:
             return None
         if attempts >= len(self.retry_schedule_seconds):
             return None
-        return int(self.retry_schedule_seconds[attempts])
+        return int(self.retry_schedule_seconds[attempts])  # pyrefly: ignore[unnecessary-type-conversion]  # the YAML file may hold a float or a string
 
 
 def _read_secret(file: str, env_name: str) -> str:

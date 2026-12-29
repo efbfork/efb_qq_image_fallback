@@ -84,6 +84,11 @@ The slave must name failed images after their MD5 (`filename =
 "<md5>.image"`); otherwise only failures whose QQ URL contains the hash
 can be recovered.
 
+## Development
+
+`uv sync` sets up the environment from `uv.lock`, with ETM from the fork's
+`dev` branch. Then `uv run pytest` and `uv run pyrefly check`.
+
 ## Configuration
 
 See `config.example.yaml`. The minimum required setting is

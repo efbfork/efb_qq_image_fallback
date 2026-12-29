@@ -70,10 +70,10 @@ class Uploader(threading.Thread):
         folder: Path,
         should_stop: Callable[[], bool],
         name: str = "qqimg-fallback-uploader",
-    ):
+    ) -> None:
         super().__init__(name=name, daemon=True)
         self.cfg = cfg
-        self._auth = (cfg.upload_user, password) if cfg.upload_user else None
+        self._auth = (cfg.upload_user, password) if cfg.upload_user else httpx.USE_CLIENT_DEFAULT
         self.should_stop = should_stop
         # The waiting images, each named after its MD5.
         self._folder = folder
@@ -87,7 +87,7 @@ class Uploader(threading.Thread):
         self._stop_event.set()
 
     def _stopped(self) -> bool:
-        return self._stop_event.is_set() or bool(self.should_stop())
+        return self._stop_event.is_set() or self.should_stop()
 
     # --- called from the slave thread -----------------------------------
 

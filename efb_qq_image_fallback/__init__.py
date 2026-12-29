@@ -16,14 +16,16 @@ import logging
 import re
 import sys
 import threading
+from email.message import Message as HeaderMap
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Optional
+from typing import IO, BinaryIO, Optional, cast
 from urllib.parse import parse_qs, urlparse
 
 from ehforwarderbot import Message, MsgType, Status, coordinator
+from ehforwarderbot.chat import Chat, ChatMember
 from ehforwarderbot.middleware import Middleware
-from ehforwarderbot.types import InstanceID, ModuleID
+from ehforwarderbot.types import ChatID, InstanceID, MessageID, ModuleID
 from ehforwarderbot.utils import get_config_path, get_data_path
 
 from .config import Config
@@ -64,11 +66,11 @@ _STICKER_MARK = "blueset.telegram.qq_sticker"
 
 
 class QQImageFallbackMiddleware(Middleware):
-    middleware_id = "qqimg.fallback"
+    middleware_id = ModuleID("qqimg.fallback")
     middleware_name = "QQ Image Fallback Middleware"
     __version__ = __version__
 
-    def __init__(self, instance_id: Optional[InstanceID] = None):
+    def __init__(self, instance_id: Optional[InstanceID] = None) -> None:
         super().__init__(instance_id)
         _show_info_logs()
 
@@ -234,7 +236,7 @@ class QQImageFallbackMiddleware(Middleware):
         if self._stopping.is_set():
             return True
         exit_event = _efb_exit_event()
-        return bool(exit_event is not None and exit_event.is_set())
+        return exit_event is not None and exit_event.is_set()
 
     def _start_shutdown_watcher(self) -> None:
         exit_event = _efb_exit_event()
@@ -274,8 +276,8 @@ class QQImageFallbackMiddleware(Middleware):
             def do_POST(self) -> None:
                 self._handle_refresh()
 
-            def log_message(self, fmt: str, *args) -> None:
-                log.debug("refresh api: " + fmt, *args)
+            def log_message(self, format: str, *args: object) -> None:
+                log.debug("refresh api: " + format, *args)
 
             def _handle_refresh(self) -> None:
                 parsed = urlparse(self.path)
@@ -329,7 +331,7 @@ class QQImageFallbackMiddleware(Middleware):
                         seen.add(hash_)
                 return hashes, None
 
-            def _write_json(self, status: int, body: dict) -> None:
+            def _write_json(self, status: int, body: dict[str, object]) -> None:
                 data = json.dumps(body).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -379,7 +381,7 @@ class QQImageFallbackMiddleware(Middleware):
         if server_thread is not None and server_thread is not threading.current_thread():
             server_thread.join(timeout=5)
 
-    def _refresh_api_authorized(self, query: str, headers) -> bool:
+    def _refresh_api_authorized(self, query: str, headers: HeaderMap) -> bool:
         token = self.cfg.refresh_api_token
         if not token:
             return True
@@ -550,7 +552,7 @@ class QQImageFallbackMiddleware(Middleware):
 
     # --- edit delivery (called from worker thread) ----------------------
 
-    def _deliver_edit(self, row: PendingRow, fresh_file) -> bool:
+    def _deliver_edit(self, row: PendingRow, fresh_file: IO[bytes]) -> bool:
         """Called by RetryWorker with the recovered image. A placeholder
         image or a shop sticker's name is edited in place; a failure text
         gets the image as a reply quoting it.
@@ -567,7 +569,7 @@ class QQImageFallbackMiddleware(Middleware):
                 return True  # Don't keep retrying; just drop.
 
             try:
-                chat = slave.get_chat(row.chat_uid)
+                chat = slave.get_chat(ChatID(row.chat_uid))
             except Exception as e:
                 log.info(
                     "get_chat(%s) failed on %s: %s; will retry later",
@@ -589,13 +591,13 @@ class QQImageFallbackMiddleware(Middleware):
                 target = Message()
                 target.chat = chat
                 target.author = author
-                target.uid = row.msg_uid
+                target.uid = MessageID(row.msg_uid)
                 target.type = MsgType.Text
                 target.text = row.message_text
-                edit.uid = f"{row.msg_uid}.fill"
+                edit.uid = MessageID(f"{row.msg_uid}.fill")
                 edit.target = target
             else:
-                edit.uid = row.msg_uid
+                edit.uid = MessageID(row.msg_uid)
                 edit.edit = True
                 edit.edit_media = True
 
@@ -655,11 +657,11 @@ def _is_hash_id(value: str) -> bool:
     return len(value) == 32 and all(c in "0123456789abcdef" for c in value)
 
 
-def _attach_image(message: Message, file, filename_stem: str = "qqfallback") -> None:
+def _attach_image(message: Message, file: IO[bytes], filename_stem: str = "qqfallback") -> None:
     """Mutate message in place: text failure → image with the given file."""
     message.type = MsgType.Image
-    message.file = file
-    message.path = file.name
+    message.file = cast(BinaryIO, file)  # a temporary file is one, but is not declared as one
+    message.path = Path(file.name)
     try:
         import magic
         mime = magic.from_file(file.name, mime=True)
@@ -674,7 +676,7 @@ def _attach_image(message: Message, file, filename_stem: str = "qqfallback") -> 
         message.type = MsgType.Animation
 
 
-def _author_info(author) -> tuple[Optional[str], Optional[str], Optional[str], str]:
+def _author_info(author: ChatMember) -> tuple[Optional[str], Optional[str], Optional[str], str]:
     kind = "member"
     try:
         from ehforwarderbot.chat import SelfChatMember, SystemChatMember
@@ -686,8 +688,9 @@ def _author_info(author) -> tuple[Optional[str], Optional[str], Optional[str], s
         pass
 
     uid = getattr(author, "uid", None)
-    name = getattr(author, "name", None)
-    alias = getattr(author, "alias", None)
+    # EFB says these are text, but a channel may set anything: they are converted before they are stored.
+    name: object = getattr(author, "name", None)
+    alias: object = getattr(author, "alias", None)
     return (
         str(uid) if uid else None,
         str(name) if name else None,
@@ -696,10 +699,10 @@ def _author_info(author) -> tuple[Optional[str], Optional[str], Optional[str], s
     )
 
 
-def _resolve_author(chat, row: PendingRow):
+def _resolve_author(chat: Chat, row: PendingRow):
     if row.author_uid:
         try:
-            return chat.get_member(row.author_uid)
+            return chat.get_member(ChatID(row.author_uid))
         except KeyError:
             pass
 
@@ -710,13 +713,13 @@ def _resolve_author(chat, row: PendingRow):
                 return chat.self
             return chat.add_self()
         if row.author_kind == "system":
-            return chat.add_system_member(name=name, alias=alias, uid=row.author_uid)
-        return chat.add_member(name=name, alias=alias, uid=row.author_uid)
+            return chat.add_system_member(name=name, alias=alias, uid=ChatID(row.author_uid))
+        return chat.add_member(name=name, alias=alias, uid=ChatID(row.author_uid))
 
     return _best_effort_author(chat)
 
 
-def _best_effort_author(chat):
+def _best_effort_author(chat: Chat):
     try:
         from ehforwarderbot.chat import SelfChatMember
         other = getattr(chat, "other", None)
@@ -730,7 +733,7 @@ def _best_effort_author(chat):
     return getattr(chat, "self", None) or _synthetic_author(chat)
 
 
-def _synthetic_author(chat):
+def _synthetic_author(chat: Chat):
     """Fallback author when chat.self isn't populated.
     Most masters ignore author on edit, but set something sensible."""
     try:

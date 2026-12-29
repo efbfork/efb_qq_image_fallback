@@ -14,9 +14,35 @@ dependencies = [
 [project.entry-points."ehforwarderbot.middleware"]
 "qqimg.fallback" = "efb_qq_image_fallback:QQImageFallbackMiddleware"
 
+[dependency-groups]
+dev = [
+    "efb-telegram-master",  # the master: the middleware keeps its tables in ETM's database
+    "pyrefly==1.5.3",
+    "pytest",
+    "setuptools<82",  # ehforwarderbot imports pkg_resources, which setuptools 82 dropped
+    "types-PyYAML",
+]
+
+[tool.uv.sources]
+efb-telegram-master = { git = "https://github.com/Ovler-Young/efb-telegram-master", branch = "dev" }
+
 [build-system]
 requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["efb_qq_image_fallback*"]
+
+[tool.pyrefly]
+preset = "strict"
+python-version = "3.12"  # where the server is going; the code still has to run on 3.10
+project-includes = ["efb_qq_image_fallback", "tests"]
+search-path = [".", "tests"]  # the test files import each other by name
+
+[tool.pyrefly.errors]
+missing-override-decorator = false  # typing.override exists from Python 3.12
+
+# Tests hand stand-ins to typed code on purpose; "basic" still finds names, imports and syntax that are wrong.
+[[tool.pyrefly.sub-config]]
+matches = "tests/**"
+preset = "basic"
