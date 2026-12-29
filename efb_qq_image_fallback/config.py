@@ -60,7 +60,7 @@ class Config:
     worker_temp_budget_bytes: int = DEFAULT_WORKER_TEMP_BUDGET_BYTES
 
     # HTTP headers to attach to the fallback request, e.g. for basic auth.
-    request_headers: dict = field(default_factory=dict)
+    request_headers: dict[str, str] = field(default_factory=dict)
 
     # Restrict processing to these slave channel module IDs.
     # Empty list = process any slave (but the marker check still requires

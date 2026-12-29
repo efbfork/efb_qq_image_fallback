@@ -34,7 +34,7 @@ BROWSER_HEADERS = {
 }
 
 
-def _browser_headers(url: str) -> dict:
+def _browser_headers(url: str) -> dict[str, str]:
     """BROWSER_HEADERS. Browsers send the sec-ch-ua ones over https only."""
     if url.startswith("https:"):
         return BROWSER_HEADERS
@@ -158,7 +158,7 @@ class ResponseTooLarge(Exception):
     pass
 
 
-def close_and_unlink(file: IO) -> None:
+def close_and_unlink(file: IO[bytes]) -> None:
     name = getattr(file, "name", None)
     try:
         file.close()
@@ -179,7 +179,7 @@ def build_url(server_base: str, hash_: str) -> str:
 
 def _store_stream(
     resp: httpx.Response, max_bytes: int, raise_on_max_bytes: bool = False
-) -> Optional[IO]:
+) -> Optional[IO[bytes]]:
     # Deleted when closed. An arrival-time hit hands the file to the master,
     # and closing it is the only sign that the master is done with it.
     tmp = tempfile.NamedTemporaryFile(prefix="qqimg-fb-")
@@ -208,9 +208,9 @@ def fetch_sync(
     url: str,
     timeout: float,
     max_bytes: int = 0,
-    headers: Optional[dict] = None,
+    headers: Optional[dict[str, str]] = None,
     raise_on_max_bytes: bool = False,
-) -> Optional[IO]:
+) -> Optional[IO[bytes]]:
     """headers are those for the backup server. A request without them is one to QQ."""
     if headers is None:
         headers = _browser_headers(url)

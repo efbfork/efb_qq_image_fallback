@@ -16,9 +16,10 @@ import logging
 import re
 import sys
 import threading
+from email.message import Message as HeaderMap
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Optional
+from typing import IO, BinaryIO, Optional, cast
 from urllib.parse import parse_qs, urlparse
 
 from ehforwarderbot import Message, MsgType, Status, coordinator
@@ -275,7 +276,7 @@ class QQImageFallbackMiddleware(Middleware):
             def do_POST(self) -> None:
                 self._handle_refresh()
 
-            def log_message(self, format: str, *args) -> None:
+            def log_message(self, format: str, *args: object) -> None:
                 log.debug("refresh api: " + format, *args)
 
             def _handle_refresh(self) -> None:
@@ -330,7 +331,7 @@ class QQImageFallbackMiddleware(Middleware):
                         seen.add(hash_)
                 return hashes, None
 
-            def _write_json(self, status: int, body: dict) -> None:
+            def _write_json(self, status: int, body: dict[str, object]) -> None:
                 data = json.dumps(body).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -380,7 +381,7 @@ class QQImageFallbackMiddleware(Middleware):
         if server_thread is not None and server_thread is not threading.current_thread():
             server_thread.join(timeout=5)
 
-    def _refresh_api_authorized(self, query: str, headers) -> bool:
+    def _refresh_api_authorized(self, query: str, headers: HeaderMap) -> bool:
         token = self.cfg.refresh_api_token
         if not token:
             return True
@@ -551,7 +552,7 @@ class QQImageFallbackMiddleware(Middleware):
 
     # --- edit delivery (called from worker thread) ----------------------
 
-    def _deliver_edit(self, row: PendingRow, fresh_file) -> bool:
+    def _deliver_edit(self, row: PendingRow, fresh_file: IO[bytes]) -> bool:
         """Called by RetryWorker with the recovered image. A placeholder
         image or a shop sticker's name is edited in place; a failure text
         gets the image as a reply quoting it.
@@ -656,11 +657,11 @@ def _is_hash_id(value: str) -> bool:
     return len(value) == 32 and all(c in "0123456789abcdef" for c in value)
 
 
-def _attach_image(message: Message, file, filename_stem: str = "qqfallback") -> None:
+def _attach_image(message: Message, file: IO[bytes], filename_stem: str = "qqfallback") -> None:
     """Mutate message in place: text failure → image with the given file."""
     message.type = MsgType.Image
-    message.file = file
-    message.path = file.name
+    message.file = cast(BinaryIO, file)  # a temporary file is one, but is not declared as one
+    message.path = Path(file.name)
     try:
         import magic
         mime = magic.from_file(file.name, mime=True)
@@ -718,7 +719,7 @@ def _resolve_author(chat: Chat, row: PendingRow):
     return _best_effort_author(chat)
 
 
-def _best_effort_author(chat):
+def _best_effort_author(chat: Chat):
     try:
         from ehforwarderbot.chat import SelfChatMember
         other = getattr(chat, "other", None)
@@ -732,7 +733,7 @@ def _best_effort_author(chat):
     return getattr(chat, "self", None) or _synthetic_author(chat)
 
 
-def _synthetic_author(chat):
+def _synthetic_author(chat: Chat):
     """Fallback author when chat.self isn't populated.
     Most masters ignore author on edit, but set something sensible."""
     try:

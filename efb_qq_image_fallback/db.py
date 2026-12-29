@@ -15,6 +15,7 @@ from peewee import (
     CompositeKey,
     Database,
     DoubleField,
+    Expression,
     IntegerField,
     TextField,
 )
@@ -81,7 +82,7 @@ class Queue:
         with connection_scope(_database):
             database.create_tables([PendingRow, Sighting])
 
-    def enqueue(self, row: dict) -> bool:
+    def enqueue(self, row: dict[str, object]) -> bool:
         """Insert a pending entry. Returns True if inserted, False if it
         was already present (same chat+msg) or could not be stored: the
         message it belongs to goes on regardless. Idempotent by design.
@@ -92,7 +93,7 @@ class Queue:
             log.exception("queueing hash=%s for a later fill failed", row["hash"])
             return False
 
-    def add_sighting(self, row: dict) -> None:
+    def add_sighting(self, row: dict[str, object]) -> None:
         """Store a sighting, unless it is already stored."""
         _add(Sighting, row)
 
@@ -105,7 +106,7 @@ class Queue:
     def pending_by_hashes(self, hashes: list[str]) -> list[PendingRow]:
         return self._rows(PendingRow.hash.in_(hashes))  # pyrefly: ignore[bad-argument-count, bad-argument-type]  # pyrefly does not bind the operators of peewee's stubs
 
-    def _rows(self, *where, limit: int | None = None) -> list[PendingRow]:
+    def _rows(self, *where: Expression, limit: int | None = None) -> list[PendingRow]:
         rows = PendingRow.select().where(PendingRow.id.not_in(self._gone), *where)  # pyrefly: ignore[bad-argument-count, bad-argument-type]  # pyrefly does not bind the operators of peewee's stubs
         with connection_scope(_database):
             return list(rows.order_by(PendingRow.next_try_at, PendingRow.id).limit(limit))
@@ -133,7 +134,7 @@ class Queue:
             return PendingRow.select().count()
 
 
-def _add(model: type[BaseModel], row: dict) -> bool:
+def _add(model: type[BaseModel], row: dict[str, object]) -> bool:
     """Insert the row, unless it is there already. Returns whether it was
     inserted."""
     with connection_scope(_database):

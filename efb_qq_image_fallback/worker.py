@@ -443,7 +443,7 @@ def _chat_key(row: PendingRow) -> str:
     return f"{row.chat_module_id}:{row.chat_uid}"
 
 
-def _file_size(file) -> int:
+def _file_size(file: IO[bytes]) -> int:
     try:
         return os.fstat(file.fileno()).st_size
     except Exception:
