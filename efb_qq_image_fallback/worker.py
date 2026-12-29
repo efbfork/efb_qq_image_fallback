@@ -12,7 +12,7 @@ import queue as stdqueue
 import threading
 import time
 from collections import defaultdict, deque
-from typing import Callable, Optional
+from typing import IO, Callable, Optional
 
 from .config import DEFAULT_WORKER_TEMP_BUDGET_BYTES, Config
 from .db import PendingRow, Queue
@@ -29,7 +29,7 @@ from .upload import file_md5, unlink_quietly
 log = logging.getLogger(__name__)
 
 
-EditCallback = Callable[[PendingRow, "object"], bool]
+EditCallback = Callable[[PendingRow, IO[bytes]], bool]
 """Takes (row, open_file) and returns True iff the edit was delivered
 successfully. Worker removes the DB row on True, reschedules on False."""
 
@@ -145,7 +145,7 @@ class RetryWorker(threading.Thread):
         if self.should_stop is None:
             return False
         try:
-            return bool(self.should_stop())
+            return self.should_stop()
         except Exception:
             log.debug("worker stop callback failed", exc_info=True)
             return False
@@ -227,7 +227,7 @@ class RetryWorker(threading.Thread):
             return
 
         by_hash = _group_by_hash(rows)
-        payloads: dict[str, object] = {}
+        payloads: dict[str, IO[bytes]] = {}
         retained_bytes = 0
 
         try:
@@ -239,7 +239,7 @@ class RetryWorker(threading.Thread):
                 shop_url = next((r.original_url for r in group if shop_sticker_id(r.original_url)), None)
                 url = shop_url or build_url(self.cfg.server_base_url, h)
                 budget = _worker_temp_budget(self.cfg)
-                fetch_max_bytes = int(self.cfg.max_bytes)
+                fetch_max_bytes = int(self.cfg.max_bytes)  # pyrefly: ignore[unnecessary-type-conversion]  # the YAML file may hold a float or a string
                 budget_limited_fetch = False
                 if budget > 0:
                     remaining_budget = max(0, budget - retained_bytes)
@@ -376,7 +376,7 @@ class RetryWorker(threading.Thread):
             self._reschedule_one(r)
 
     def _defer_all(self, rows: list[PendingRow]) -> None:
-        next_at = time.time() + max(1, int(self.cfg.poll_interval_seconds))
+        next_at = time.time() + max(1, int(self.cfg.poll_interval_seconds))  # pyrefly: ignore[unnecessary-type-conversion]  # the YAML file may hold a float or a string
         for r in rows:
             self.queue.defer(r.id, next_at)
 
@@ -455,7 +455,7 @@ def _file_size(file) -> int:
 
 
 def _worker_temp_budget(cfg: Config) -> int:
-    budget = int(cfg.worker_temp_budget_bytes)
+    budget = int(cfg.worker_temp_budget_bytes)  # pyrefly: ignore[unnecessary-type-conversion]  # the YAML file may hold a float or a string
     if budget <= 0:
         return DEFAULT_WORKER_TEMP_BUDGET_BYTES
     return budget

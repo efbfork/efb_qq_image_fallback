@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from typing import cast
 
 from efb_telegram_master.db import BaseModel, ContentTextField, database
 from efb_telegram_master.db_runtime import connection_scope
@@ -12,12 +13,16 @@ from peewee import (
     BigIntegerField,
     BooleanField,
     CompositeKey,
+    Database,
     DoubleField,
     IntegerField,
     TextField,
 )
 
 log = logging.getLogger(__name__)
+
+# ETM's database is a proxy for one; its connection_scope is typed for the database itself.
+_database = cast(Database, database)
 
 
 class PendingRow(BaseModel):
@@ -42,7 +47,7 @@ class PendingRow(BaseModel):
     kind = TextField(default="placeholder")
     sticker = BooleanField(default=False)  # QQ marked the picture as a sticker
 
-    class Meta:
+    class Meta:  # pyrefly: ignore[bad-override]  # peewee reads the Meta of each model class by itself
         table_name = "image_pending"
         indexes = ((("chat_module_id", "chat_uid", "msg_uid"), True),)
 
@@ -59,7 +64,7 @@ class Sighting(BaseModel):
     msg_uid = TextField(default="")
     seen_at = DoubleField(default=time.time)
 
-    class Meta:
+    class Meta:  # pyrefly: ignore[bad-override]  # peewee reads the Meta of each model class by itself
         table_name = "image_sighting"
         # The message comes first: pictures are looked up by it.
         primary_key = CompositeKey("chat_module_id", "chat_uid", "msg_uid", "md5", "fileid")
@@ -73,7 +78,7 @@ class Queue:
         # Rows whose removal failed. They stay hidden until one works, so that
         # a picture that went out is not sent again.
         self._gone: set[int] = set()
-        with connection_scope(database):
+        with connection_scope(_database):
             database.create_tables([PendingRow, Sighting])
 
     def enqueue(self, row: dict) -> bool:
@@ -92,44 +97,44 @@ class Queue:
         _add(Sighting, row)
 
     def due(self, limit: int = 100) -> list[PendingRow]:
-        return self._rows(PendingRow.next_try_at <= time.time(), limit=limit)
+        return self._rows(PendingRow.next_try_at <= time.time(), limit=limit)  # pyrefly: ignore[unsupported-operation]  # pyrefly does not bind the operators of peewee's stubs
 
     def all_pending(self, limit: int | None = None) -> list[PendingRow]:
         return self._rows(limit=limit)
 
     def pending_by_hashes(self, hashes: list[str]) -> list[PendingRow]:
-        return self._rows(PendingRow.hash.in_(hashes))
+        return self._rows(PendingRow.hash.in_(hashes))  # pyrefly: ignore[bad-argument-count, bad-argument-type]  # pyrefly does not bind the operators of peewee's stubs
 
     def _rows(self, *where, limit: int | None = None) -> list[PendingRow]:
-        rows = PendingRow.select().where(PendingRow.id.not_in(self._gone), *where)
-        with connection_scope(database):
+        rows = PendingRow.select().where(PendingRow.id.not_in(self._gone), *where)  # pyrefly: ignore[bad-argument-count, bad-argument-type]  # pyrefly does not bind the operators of peewee's stubs
+        with connection_scope(_database):
             return list(rows.order_by(PendingRow.next_try_at, PendingRow.id).limit(limit))
 
     def has_hash(self, hash_: str) -> bool:
-        with connection_scope(database):
+        with connection_scope(_database):
             return PendingRow.select().where(PendingRow.hash == hash_).exists()
 
     def reschedule(self, row_id: int, attempts: int, next_try_at: float) -> None:
-        with connection_scope(database):
+        with connection_scope(_database):
             PendingRow.update(attempts=attempts, next_try_at=next_try_at).where(PendingRow.id == row_id).execute()
 
     def defer(self, row_id: int, next_try_at: float) -> None:
-        with connection_scope(database):
+        with connection_scope(_database):
             PendingRow.update(next_try_at=next_try_at).where(PendingRow.id == row_id).execute()
 
     def remove(self, row_id: int) -> None:
         self._gone.add(row_id)
-        with connection_scope(database):
-            PendingRow.delete().where(PendingRow.id.in_(self._gone)).execute()
+        with connection_scope(_database):
+            PendingRow.delete().where(PendingRow.id.in_(self._gone)).execute()  # pyrefly: ignore[bad-argument-count, bad-argument-type]  # pyrefly does not bind the operators of peewee's stubs
         self._gone.clear()
 
     def count(self) -> int:
-        with connection_scope(database):
+        with connection_scope(_database):
             return PendingRow.select().count()
 
 
 def _add(model: type[BaseModel], row: dict) -> bool:
     """Insert the row, unless it is there already. Returns whether it was
     inserted."""
-    with connection_scope(database):
+    with connection_scope(_database):
         return model.insert(row).on_conflict_ignore().as_rowcount().execute() == 1

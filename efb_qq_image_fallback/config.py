@@ -137,7 +137,7 @@ class Config:
             return None
         if attempts >= len(self.retry_schedule_seconds):
             return None
-        return int(self.retry_schedule_seconds[attempts])
+        return int(self.retry_schedule_seconds[attempts])  # pyrefly: ignore[unnecessary-type-conversion]  # the YAML file may hold a float or a string
 
 
 def _read_secret(file: str, env_name: str) -> str:

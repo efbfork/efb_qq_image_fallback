@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlparse
 
 from ehforwarderbot import Message, MsgType, Status, coordinator
 from ehforwarderbot.middleware import Middleware
-from ehforwarderbot.types import InstanceID, ModuleID
+from ehforwarderbot.types import ChatID, InstanceID, MessageID, ModuleID
 from ehforwarderbot.utils import get_config_path, get_data_path
 
 from .config import Config
@@ -64,7 +64,7 @@ _STICKER_MARK = "blueset.telegram.qq_sticker"
 
 
 class QQImageFallbackMiddleware(Middleware):
-    middleware_id = "qqimg.fallback"
+    middleware_id = ModuleID("qqimg.fallback")
     middleware_name = "QQ Image Fallback Middleware"
     __version__ = __version__
 
@@ -234,7 +234,7 @@ class QQImageFallbackMiddleware(Middleware):
         if self._stopping.is_set():
             return True
         exit_event = _efb_exit_event()
-        return bool(exit_event is not None and exit_event.is_set())
+        return exit_event is not None and exit_event.is_set()
 
     def _start_shutdown_watcher(self) -> None:
         exit_event = _efb_exit_event()
@@ -274,8 +274,8 @@ class QQImageFallbackMiddleware(Middleware):
             def do_POST(self) -> None:
                 self._handle_refresh()
 
-            def log_message(self, fmt: str, *args) -> None:
-                log.debug("refresh api: " + fmt, *args)
+            def log_message(self, format: str, *args) -> None:
+                log.debug("refresh api: " + format, *args)
 
             def _handle_refresh(self) -> None:
                 parsed = urlparse(self.path)
@@ -567,7 +567,7 @@ class QQImageFallbackMiddleware(Middleware):
                 return True  # Don't keep retrying; just drop.
 
             try:
-                chat = slave.get_chat(row.chat_uid)
+                chat = slave.get_chat(ChatID(row.chat_uid))
             except Exception as e:
                 log.info(
                     "get_chat(%s) failed on %s: %s; will retry later",
@@ -589,13 +589,13 @@ class QQImageFallbackMiddleware(Middleware):
                 target = Message()
                 target.chat = chat
                 target.author = author
-                target.uid = row.msg_uid
+                target.uid = MessageID(row.msg_uid)
                 target.type = MsgType.Text
                 target.text = row.message_text
-                edit.uid = f"{row.msg_uid}.fill"
+                edit.uid = MessageID(f"{row.msg_uid}.fill")
                 edit.target = target
             else:
-                edit.uid = row.msg_uid
+                edit.uid = MessageID(row.msg_uid)
                 edit.edit = True
                 edit.edit_media = True
 
