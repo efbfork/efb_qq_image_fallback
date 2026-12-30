@@ -12,7 +12,7 @@ import queue as stdqueue
 import threading
 import time
 from collections import defaultdict, deque
-from typing import IO, Callable, Optional
+from typing import IO, Callable, Optional, override
 
 from .config import DEFAULT_WORKER_TEMP_BUDGET_BYTES, Config
 from .db import PendingRow, Queue
@@ -112,6 +112,7 @@ class RetryWorker(threading.Thread):
             return None
         return fresh[0]
 
+    @override
     def run(self) -> None:
         log.info("retry worker started")
         while not self._should_stop():

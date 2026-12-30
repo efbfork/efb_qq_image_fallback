@@ -15,7 +15,7 @@ import shutil
 import tempfile
 import threading
 from pathlib import Path
-from typing import Callable
+from typing import Callable, override
 
 import httpx
 
@@ -106,6 +106,7 @@ class Uploader(threading.Thread):
 
     # --- upload thread --------------------------------------------------
 
+    @override
     def run(self) -> None:
         log.info(
             "image uploader started; target=%s, waiting=%d",
