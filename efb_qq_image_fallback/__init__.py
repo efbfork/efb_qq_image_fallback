@@ -19,7 +19,7 @@ import threading
 from email.message import Message as HeaderMap
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import IO, BinaryIO, Optional, cast
+from typing import IO, BinaryIO, Optional, cast, override
 from urllib.parse import parse_qs, urlparse
 
 from ehforwarderbot import Message, MsgType, Status, coordinator
@@ -107,6 +107,7 @@ class QQImageFallbackMiddleware(Middleware):
 
     # --- framework hooks ------------------------------------------------
 
+    @override
     def process_message(self, message: Message) -> Optional[Message]:
         """Watch QQ slave images: upload good ones and use them to fill
         earlier failures; for image-failure text, try the fallback
@@ -161,6 +162,7 @@ class QQImageFallbackMiddleware(Middleware):
         self._record_sighting(message, hash_, url)
         return self._handle_failure(message, hash_, url)
 
+    @override
     def process_status(self, status: Status) -> Optional[Status]:
         return status
 
@@ -276,6 +278,7 @@ class QQImageFallbackMiddleware(Middleware):
             def do_POST(self) -> None:
                 self._handle_refresh()
 
+            @override
             def log_message(self, format: str, *args: object) -> None:
                 log.debug("refresh api: " + format, *args)
 

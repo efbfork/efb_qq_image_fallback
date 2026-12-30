@@ -52,7 +52,7 @@ for example each delivered fill.
 - ETM from the [Ovler-Young fork](https://github.com/Ovler-Young/efb-telegram-master) as
   the master: this middleware's tables are in its database, PostgreSQL
   or SQLite.
-- Python 3.10+, `httpx`, `PyYAML`, `python-magic`.
+- Python 3.12+, `httpx`, `PyYAML`, `python-magic`.
 
 ## Install
 
